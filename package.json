@@ -1,0 +1,12 @@
+{
+  "name": "red4ext-mp",
+  "version": "0.1.10",
+  "private": true,
+  "scripts": {
+    "build": "node tools/build.cjs",
+    "test": "node --test tests/*.test.cjs",
+    "scan": "node tools/scan.cjs",
+    "verify": "node tools/verify.cjs",
+    "migrate": "node tools/migrate.cjs"
+  }
+}

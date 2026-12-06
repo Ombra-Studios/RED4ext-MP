@@ -1,0 +1,3 @@
+server_script = "./server.js"
+client_script = "./client.js"
+use_game_natives = true

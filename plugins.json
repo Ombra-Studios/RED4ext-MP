@@ -1,0 +1,8 @@
+{
+  "server": [
+    {"path":"plugins/demo/server.js","config":{"message":"Ombra-Net RED4ext-MP ready"}}
+  ],
+  "client": [
+    {"path":"plugins/demo/client.js","config":{}}
+  ]
+}
