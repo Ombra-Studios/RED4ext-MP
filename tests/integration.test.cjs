@@ -1,4 +1,5 @@
-// v0.2.0 integration: core.js wired to the loader, SDK modules, log sinks, fault journal and server game states.
+// v0.2.0/v0.3.0 integration: core.js wired to the loader, SDK modules, log sinks, fault journal, server game states and the
+// v0.3.0 modules (natives-classes, game-facades, engine-layouts, resource-depot, script-report-model).
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm');
@@ -11,6 +12,9 @@ const load=(side,ctx={})=>vm.runInNewContext(runtimeSources(side).map(src).join(
 const j=x=>JSON.parse(JSON.stringify(x));
 const quiet={debug(){},info(){},warn(){},error(){},log(){}};
 const P=(id,extra={},main=()=>true)=>({Supports:()=>1,Query:()=>({id,version:'1.0.0',author:'test',sdk:'1.0.0',runtime:'independent',...extra}),Main:main});
+// The default game version probe uses new mp.game.inkMenuScenario() (absent from clientMp, so it fails there); tests pass
+// the embedder option gameVersionProbes over a synthetic getter. The Codeware GetSystemRequestsHandler getter is never called.
+const PROBE=[['GetVersionSource','GetGameVersion']];
 function clientMp(game={},extra={}){
   const stages={},hooks={};
   const mp={game:{onTweak:f=>stages.onTweak=f,onInit:f=>stages.onInit=f,onGameLoaded:f=>stages.onGameLoaded=f,
@@ -28,7 +32,7 @@ test('Sdk table keeps the v1 members and exposes the SDK modules', () => {
   const {core}=load('server');let sdk;
   const rt=core.createRuntime({side:'server',mp:{},log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})]});rt.start();
   try{
-    assert.equal(core.VERSION,'0.2.0');
+    assert.equal(core.VERSION,'0.3.0');
     assert.ok(Object.isFrozen(sdk));
     for(const k of ['runtime','logger','hooking','gameStates','scripts'])assert.ok(k in sdk,k);
     assert.equal(sdk.runtime,'CyberMP');assert.equal(sdk.runtimeVersion,null);assert.equal(sdk.runtimeFileVer,null);assert.equal(sdk.host,'CyberMP');assert.equal(sdk.runtimeInfo.gameVersionStatus,'unavailable');
@@ -44,7 +48,76 @@ test('Sdk table keeps the v1 members and exposes the SDK modules', () => {
     const c=sdk.capabilities;
     assert.equal(c.hashing,true);assert.equal(c.containers,true);assert.equal(c.rttiSystem,true);assert.equal(c.gameVersion,false);
     assert.equal(c.serverTicks,true);assert.equal(c.serverGameStates,true);assert.equal(c.fileLogs,false);
+    // v0.3.0 modules on the server: pure parts work, game-facing parts deny, the depot is not bundled.
+    assert.equal(sdk.natives.TweakDB.GetDefaultFlatValue('Bool').value,false);
+    assert.throws(()=>sdk.natives.ExecuteStaticFunction('Vector4','EmptyVector'),/client-only/);
+    assert.throws(()=>sdk.natives.GetClass('Vector4'),/client-only/);assert.throws(()=>sdk.natives.New('Vector4'),/client-only/);
+    assert.throws(()=>sdk.scripting.Stack.CStack('Vector4'),/client-only/);
+    assert.throws(()=>sdk.scripting.Stack.CStackFrame(),/CStackFrame unavailable/);
+    assert.equal(sdk.scripting.ScriptReport.Create().HasErrors(),false);
+    assert.throws(()=>sdk.scripting.Scripted.CreateScriptedClass(),/CreateScripted unavailable/);
+    assert.equal(sdk.facades.side,'server');assert.throws(()=>sdk.facades.physics.Trace(),/client-only/);
+    assert.equal(sdk.facades.physics.FIELDS.length,12);
+    assert.equal(sdk.engineLayouts.LocKey.Create(5).primaryKey,'5');
+    assert.equal(sdk.resourceDepot,null);assert.equal(sdk.nativeClasses,null);
+    for(const k of ['classCatalog','staticCalls','constructors','scriptStack','physicsTrace','engineTerminate','archiveIndex','nativeClasses','localizedText'])assert.equal(c[k],false,k);
+    assert.equal(c.engineLayouts,true);assert.equal(c.scriptReport,true);
+    assert.equal(rt.diagnostics().mpClasses.provided,false);
   }finally{rt.stop();}
+});
+
+// Synthetic format-2 MpClasses catalog (same row format as tools/gen-mpclasses-catalog.cjs; no upstream text).
+const CATALOG={format:2,source:'@cybermp/client-types',version:'2.7.1',license:'MIT',notice:'test',subset:true,fields:true,rows:[
+  ['Vector4',-1,0,'EmptyVector/0/0/0','x,y,z,w'],['ScriptGameInstance',-1,0,'GetSplit/1/1/2',''],['TweakDBManager',-1,2,'','']]};
+test('client: MpClasses catalog, game facades, depot and layouts are wired into the Sdk', () => {
+  const {core}=load('client');
+  function V4(x,y,z,w){this.x=x;this.y=y;this.z=z;this.w=w;}
+  V4.EmptyVector=()=>new V4(0,0,0,0);
+  const env=clientMp({Vector4:V4,ScriptGameInstance:{GetSplit:n=>[n,n*2]},TweakDBManager:{SetFlat:()=>{throw Error('must not be reached');}}},
+    {resources:{getCurrentName:()=>'red4ext_mp',loadFile:()=>''}});
+  let sdk,loads=0;
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})],assets:[],
+    mpClassesCatalog:()=>{loads++;return JSON.stringify(CATALOG);}});
+  rt.start();
+  try{
+    assert.equal(loads,1); // validated once at start (preload), before the flags are published
+    const c=sdk.capabilities;
+    assert.equal(c.classCatalog,true);assert.equal(c.staticCalls,true);assert.equal(c.constructors,true);assert.equal(c.scriptStack,true);
+    assert.equal(c.engineTerminate,false);assert.equal(c.archiveIndex,true);
+    assert.equal(sdk.natives.GetClass('Vector4').kind,'class'); // metadata: no stage needed
+    assert.throws(()=>sdk.natives.ExecuteStaticFunction('Vector4','EmptyVector'),/Game stage not ready/);
+    env.all();
+    assert.equal(sdk.natives.ExecuteStaticFunction('Vector4','EmptyVector').w,0);
+    assert.deepEqual([...sdk.natives.ExecuteStaticFunction('ScriptGameInstance','GetSplit',3)],[3,6]);
+    assert.equal(sdk.natives.New('Vector4',{x:2},[1,1,1,1]).x,2);
+    assert.throws(()=>sdk.natives.ExecuteStaticFunction('TweakDBManager','SetFlat','a',1),/Mod-provided MpClasses entry refused/);
+    assert.throws(()=>sdk.natives.New('Vector4',{q:1}),/Unknown field Vector4.q/);
+    const st=sdk.scripting.Stack.CStack('ScriptGameInstance',[4]);
+    assert.equal(sdk.scripting.Stack.Execute(st,'GetSplit'),true);assert.deepEqual([...st.result],[4,8]);
+    assert.equal(sdk.natives.TweakDB.GetDefaultFlatValue('Quaternion').value.r,1);
+    assert.equal(sdk.facades.side,'client');assert.equal(sdk.facades.gameengine.GetEngineState(),3);
+    assert.throws(()=>sdk.facades.gameengine.Terminate(),/Terminate disabled/);
+    assert.throws(()=>sdk.resourceDepot.LoadIndex('a'),/Archive index file empty or unreadable/);
+    assert.equal(sdk.resourceDepot.UseIndex('a',{format:1,kind:'red4ext-mp-archive-index',hash:'x',archives:[],entries:[]}),0);
+    assert.equal(rt.diagnostics().mpClasses.loaded,true);
+  }finally{rt.stop();}
+  assert.throws(()=>sdk.natives.GetClass('Vector4'),/inactive|stopped/);
+  assert.equal(rt.diagnostics().mpClasses.loaded,false);
+});
+
+test('client: a rejected or missing MpClasses catalog leaves the class flags false and the calls throw', () => {
+  const {core}=load('client');
+  for(const catalog of [null,()=>JSON.stringify({...CATALOG,format:1}),()=>JSON.stringify({...CATALOG,rows:[['TweakXL',-1,0,'Reload/0/0/0','']]})]){
+    const env=clientMp({Vector4:function(){}});let sdk;const warns=[];
+    const rt=core.createRuntime({side:'client',mp:env.mp,log:{...quiet,warn:m=>warns.push(m)},plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})],mpClassesCatalog:catalog});
+    rt.start();env.all();
+    try{
+      for(const k of ['classCatalog','staticCalls','constructors'])assert.equal(sdk.capabilities[k],false,k);
+      assert.throws(()=>sdk.natives.ExecuteStaticFunction('Vector4','EmptyVector'),catalog?/MpClasses catalog|Invalid MpClasses/:/MpClasses catalog unavailable/);
+      assert.equal(warns.length,catalog?1:0);
+    }finally{rt.stop();}
+  }
+  assert.throws(()=>core.createRuntime({side:'client',mp:clientMp().mp,log:quiet,plugins:[],allowTerminate:'yes'}),/allowTerminate must be boolean/);
 });
 
 test('isolation: a failing plugin is unloaded alone and its dependents are skipped', () => {
@@ -120,12 +193,12 @@ test('v1 Hooking: original holder and Detach by target', () => {
 
 test('client defers the runtime check to onGameLoaded and unloads a mismatching plugin', () => {
   const {core}=load('client');
-  const env=clientMp({ScriptGameInstance:{GetSystemRequestsHandler:()=>({GetGameVersion:()=>'2.50'})}});
+  const env=clientMp({ScriptGameInstance:{GetVersionSource:()=>({GetGameVersion:()=>'2.50'})}});
   const seen=[];let sdk;
   const plugins=[
     P('match',{runtime:{major:3,minor:0,build:88,revision:46235}},(h,r,s)=>{if(!r){sdk=s;s.gameStates.on('onGameLoaded',()=>seen.push('match'));}}),
     P('old',{runtime:{major:3,minor:0,build:76,revision:64179}},(h,r,s)=>{seen.push('old'+r);if(!r)s.gameStates.on('onGameLoaded',()=>seen.push('old loaded'));})];
-  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins,isolatePlugins:true});
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins,isolatePlugins:true,gameVersionProbes:PROBE});
   rt.start();
   try{
     assert.equal(rt.list().length,2);assert.equal(sdk.runtime,'CyberMP');assert.equal(sdk.runtimeVersion,null);assert.equal(sdk.runtimeFileVer,null);
@@ -146,8 +219,8 @@ test('client defers the runtime check to onGameLoaded and unloads a mismatching 
 
 test('client hotfix build: sdk.runtimeVersion stays null (no documented product SemVer), runtimeFileVer is exact', () => {
   const {core}=load('client');
-  const env=clientMp({ScriptGameInstance:{GetSystemRequestsHandler:()=>({GetGameVersion:()=>'1.63 Hotfix 1'})}});let sdk;
-  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})]});
+  const env=clientMp({ScriptGameInstance:{GetVersionSource:()=>({GetGameVersion:()=>'1.63 Hotfix 1'})}});let sdk;
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})],gameVersionProbes:PROBE});
   rt.start();
   try{
     env.all();
@@ -287,11 +360,51 @@ test('packaged server writes config.toml and plugin log files in a real Node pro
   assert.ok(logs.some(f=>/^red4ext_mp\.loader-.*\.log$/.test(f)));
 });
 
+test('without gameVersionProbes and without inkMenuScenario the Codeware getter is never called and specific-runtime plugins stay pending', () => {
+  const {core}=load('client');let touched=0;
+  const env=clientMp({ScriptGameInstance:{GetSystemRequestsHandler:()=>{touched++;return {GetGameVersion:()=>'2.50'};}}});
+  assert.throws(()=>core.createRuntime({side:'client',mp:env.mp,log:quiet,gameVersionProbes:'x'}),/gameVersionProbes must be an array/);
+  assert.throws(()=>core.createRuntime({side:'client',mp:env.mp,log:quiet,gameVersionProbes:[['GetSystemRequestsHandler','GetGameVersion']]}),/Mod-provided getter refused/);
+  let sdk;
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,isolatePlugins:true,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})]});
+  rt.start();
+  try{
+    env.all();
+    assert.equal(touched,0);
+    assert.equal(sdk.runtimeInfo.gameVersionStatus,'failed');assert.equal(sdk.runtimeFileVer,null);
+    assert.equal(rt.diagnostics().gameVersion.capabilities.gameVersion,false);
+  }finally{rt.stop();}
+});
+
+test('default version probe: new mp.game.inkMenuScenario().GetSystemRequestsHandler().GetGameVersion() after onGameLoaded', () => {
+  const {core}=load('client');let touched=0,scenarios=0;
+  const handler={GetGameVersion:()=>'2.31',ExitGame(){},IsGamePaused:()=>false};
+  const env=clientMp({inkMenuScenario:function inkMenuScenario(){scenarios++;this.GetSystemRequestsHandler=()=>handler;},
+    ScriptGameInstance:{GetSystemRequestsHandler:()=>{touched++;return handler;}}},{setTick:()=>1,clearTick(){}});
+  let sdk;
+  const plugins=[P('a',{},(h,r,s)=>{if(!r)sdk=s;}),P('old',{runtime:{major:3,minor:0,build:76,revision:64179}})];
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,isolatePlugins:true,plugins});
+  rt.start();
+  try{
+    env.stages.onTweak();env.stages.onInit();
+    assert.equal(scenarios,0,'no host access before the world loads');
+    assert.equal(sdk.runtimeVersion,null);
+    env.stages.onGameLoaded();
+    assert.equal(sdk.runtimeInfo.gameVersionStatus,'resolved');
+    assert.deepEqual(j(sdk.runtimeVersion),{major:2,minor:3,patch:1,prerelease:{type:0,number:0}});
+    assert.deepEqual(j(sdk.runtimeFileVer),{major:3,minor:0,build:80,revision:51928});
+    assert.equal(rt.diagnostics().plugins.find(p=>p.id==='old').state,'incompatible');
+    assert.equal(touched,0,'the Codeware getter is never called');
+    assert.equal(sdk.capabilities.engineTerminate,false,'allowTerminate is off by default');
+    assert.equal(sdk.capabilities.pauseEvents,true);
+  }finally{rt.stop();}
+});
+
 test('a plugin unloaded by the deferred runtime check releases its observer', () => {
   const {core}=load('client');const installed=[];let calls=0;
-  const env=clientMp({observeBefore:(c,m,f)=>installed.push(f),ScriptGameInstance:{GetSystemRequestsHandler:()=>({GetGameVersion:()=>'2.50'})}});
+  const env=clientMp({observeBefore:(c,m,f)=>installed.push(f),ScriptGameInstance:{GetVersionSource:()=>({GetGameVersion:()=>'2.50'})}});
   const plugins=[P('old',{runtime:{major:3,minor:0,build:76,revision:64179}},(h,r,s)=>{if(!r)s.hooking.ObserveBefore('C','M',()=>calls++);})];
-  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins,isolatePlugins:true});
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins,isolatePlugins:true,gameVersionProbes:PROBE});
   rt.start();
   try{
     env.stages.onTweak();env.stages.onInit();
@@ -308,7 +421,7 @@ test('a plugin that fails Main(Load) frees its override for the next plugin, ins
   const plugins=[
     P('a',{},(h,r,s)=>{if(!r){s.hooking.Override('C','M',()=>'a');s.hooking.Attach(h,{className:'C',methodName:'N',mode:'override'},()=>holder.call(),holder);return false;}}),
     P('b',{},(h,r,s)=>{if(!r){try{s.hooking.Override('C','M',(self,x,next)=>'b'+next(x));}catch(e){bErr=e.message;}}})];
-  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins,isolatePlugins:true});
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins,isolatePlugins:true,gameVersionProbes:PROBE});
   rt.start();
   try{
     assert.deepEqual(j(rt.list().map(p=>p.id)),['b']);
@@ -322,7 +435,7 @@ test('a plugin that fails Main(Load) frees its override for the next plugin, ins
 
 test('hooks over the per-plugin limit are refused, never silently untracked', () => {
   const {core}=load('client');const env=clientMp({observeBefore(){}});let sdk;
-  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})]});
+  const rt=core.createRuntime({side:'client',mp:env.mp,log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})],gameVersionProbes:PROBE});
   rt.start();
   try{
     for(let i=0;i<1024;i++)sdk.hooking.ObserveBefore('C','M'+i,()=>{});

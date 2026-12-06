@@ -810,3 +810,26 @@ test('Dump.ToDTS deterministic snapshot and ToJSON structure', () => {
   deq(d1.ToJSON(t => t.name === 'EColor'), {classes: [], enums: [JSON.parse(JSON.stringify(json.enums[0]))], bitfields: [], functions: []});
   assert.equal(JSON.stringify(json), JSON.stringify(JSON.parse(JSON.stringify(json))));
 });
+
+test('engine class metadata (opt-in RED4extMPNativeClasses): read-only views, exact names, no registration over them', () => {
+  const engineClasses = loadSrc('native-classes.js', 'RED4extMPNativeClasses');
+  const {reg, make} = setup({engineClasses});
+  const s = reg.system;
+  const obj = s.GetClass('gameObject');
+  assert.ok(obj && obj.IsEngine, 'engine class view');
+  assert.equal(obj.GetType(), s.ERTTIType.Class);
+  assert.equal(s.GetType('gameObject'), obj);
+  assert.equal(s.GetClassByScriptName('GameObject'), obj); // script alias from the SDK header ALIAS constant
+  assert.equal(s.GetClass('GameObject'), null); // GetClass takes the engine name only
+  assert.throws(() => obj.CreateInstance(), /engine class metadata only/);
+  const bf = s.GetBitfield('CensorshipFlags');
+  assert.equal(bf.GetType(), s.ERTTIType.BitField);
+  assert.equal(s.GetClass('CensorshipFlags'), null);
+  assert.equal(s.GetType('handle:gameObject'), null); // engine classes do not take part in compound types
+  const a = make('a');
+  assert.throws(() => a.api.RegisterType({kind: 'class', name: 'gameObject'}), /Engine type name/);
+  // Without the catalog (default bundle) engine class lookups stay null, as before.
+  assert.equal(setup().reg.system.GetClass('gameObject'), null);
+  const broken = setup({engineClasses: {TypeOf: () => { throw Error('x'); }, get: () => null}}).reg.system;
+  assert.equal(broken.GetClass('gameObject'), null);
+});

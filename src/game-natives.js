@@ -1,7 +1,7 @@
 // Typed game-function call layer over documented CyberMP natives (client only).
 // Source-level adaptation of RED4ext.SDK ExecuteFunction/GetSystem/Variant/TweakDB/SystemUpdate/IGameSystem.
 // Every host access goes through call(); every call site cites its docs.cyber.mp page.
-function createGameNatives({side, mp, report, requireStage, hashing=null, values=null, rtti=null, versionProbes=null, preloadGlobals=[]}) {
+function createGameNatives({side, mp, report, requireStage, hashing=null, values=null, rtti=null, versionProbes=null, preloadGlobals=[], flatValues=null}) {
   if (!['client','server'].includes(side)) throw Error('Invalid game natives side');
   if (typeof report !== 'function' || typeof requireStage !== 'function') throw Error('Invalid game natives wiring');
   const DOC = Object.freeze({
@@ -95,10 +95,68 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     return Object.freeze({major:+maj, minor:+min[0], patch:+min[1], prerelease:Object.freeze({type:0, number:0})});
   }
 
+  // Mod members are refused before any host access: CyberMP does not document them. Same lists as
+  // tools/gen-mpclasses-catalog.cjs MOD_STATICS/MOD_CLASSES (Codeware ed211b95, TweakXL 4ba1ac07, ArchiveXL 341ebd5a,
+  // pinned in MOD_SOURCES there) and src/game-facades.js MOD_GETTERS. ScriptGameInstance.GetSystemRequestsHandler is
+  // @addMethod(GameInstance) in Codeware scripts/UI/inkSystemRequestsHandler.reds.
+  const MOD_GETTERS = new Set(['ResourceDepot','InkSystem','SystemRequestsHandler','DynamicEntitySystem','OpenWorldSystem',
+    'StaticEntitySystem','WorldStateSystem','CallbackSystem','ScriptableServiceContainer']);
+  const INK_REFS = 'Border Cache Canvas Circle Flex Grid HorizontalPanel Image Mask Rectangle ScrollArea Shape Text UniformGrid VerticalPanel Video VirtualCompound';
+  const MOD_STATIC_MEMBERS = new Map([
+    ['ScriptGameInstance', [...MOD_GETTERS].map(n => 'Get' + n)], ['EngineTime', ['GetFrequency','FromTicks','ToTicks']],
+    ['entEntityID', ['FromHash','ToHash']], ['gamePersistentID', ['ForEntity','ForComponent','ToHash']],
+    ['physicsTraceResult', ['GetHitObject','GetHitEntity']], ['inkWidgetLibraryReference', ['Create']], ['inkWidgetReference', ['Create','Set']],
+    ...INK_REFS.split(' ').map(n => ['ink' + n + 'WidgetReference', ['Create']]),
+    ['GenericMessageNotification', ['Show','ShowInput']], ['meshMeshAppearance', ['SetMesh','ResetMaterialCache']],
+    ['inkWidgetLibraryResourceWrapper', ['Create','SetPath']], ['gamedataTDBIDHelper', ['FromNumber']],
+    ['gamedataTweakDBInterface', ['GetFlat','GetRecord','GetRecords','GetRecordCount','GetRecordByIndex','GetRecordIDs']]
+  ].map(([k, v]) => [k, new Set(v)]));
+  // MOD_CLASSES names of the generator, plus ScriptableEnv (derives from ScriptableService); tests check they stay equal.
+  const MOD_CLASS_KEYS = new Set(('CallbackSystem CallbackSystemEvent CallbackSystemHandler CallbackSystemTarget AxisInputEvent ' +
+    'EntityBuilderEvent EntityComponentEvent EntityLifecycleEvent GameSessionEvent inkWidgetSpawnEvent ' +
+    'KeyInputEvent ResourceEvent VehicleLightControlEvent ComponentTarget DynamicEntityTarget EntityTarget ' +
+    'inkWidgetTarget InputTarget ResourceTarget StaticEntityTarget ResourceDepot ResourceHelper ResourceAsyncRef ' +
+    'ResourceRef ResourceToken SoundBanksJson SoundBankEntry ResetSecuritySystemNetwork JobGroup JobQueue ' +
+    'EntityBuilderAppearanceWrapper EntityBuilderTemplateWrapper EntityBuilderWrapper Codeware Reflection ' +
+    'ReflectionClass ReflectionBitfield ReflectionConst ReflectionEnum ReflectionFunc ReflectionMemberFunc ' +
+    'ReflectionStaticFunc ReflectionProp ReflectionType ScriptableService ScriptableServiceContainer ' +
+    'ScriptableServiceContainerState StackTraceEntry inkComponent inkKeyInputEvent inkLayerWrapper inkSystem ' +
+    'CommunityEntryWrapper CommunityWrapper DynamicEntityEvent DynamicEntitySpec DynamicEntityState ' +
+    'DynamicEntitySystem DynamicEntitySystemPS WorldNodeSetupWrapper OpenWorldActivityRequest ' +
+    'OpenWorldActivityState OpenWorldSystem PopulationSpawnerWrapper StaticEntitySpec StaticEntitySystem ' +
+    'WorldStateSystem TweakDBManager TweakDBBatch ScriptableTweak TweakXL ArchiveXL PuppetStateSystem ScriptableEnv').split(' '));
+  const modGetter = name => { if (MOD_GETTERS.has(name)) throw Error('Mod-provided getter refused (not documented by CyberMP): ScriptGameInstance.Get' + name); };
+  // Identity check of a host target against the class objects under mp.game named above (MpClasses keys,
+  // https://docs.cyber.mp/reference/client/api/global/mpclient/). Property reads only, done once, never a host call.
+  let modTargets = null;
+  const peek = k => { try { const v = game?.[k]; return hostRef(v) ? v : null; } catch (_) { return null; } };
+  function refuseModTarget(target, name) {
+    if (!modTargets) {
+      modTargets = new Map();
+      for (const cls of [...MOD_STATIC_MEMBERS.keys(), ...MOD_CLASS_KEYS]) { const v = peek(cls); if (v && !modTargets.has(v)) modTargets.set(v, cls); }
+    }
+    const cls = modTargets.get(target);
+    if (cls === undefined) return;
+    if (MOD_STATIC_MEMBERS.get(cls)?.has(name)) throw Error('Mod-provided static refused (not documented by CyberMP): ' + cls + '.' + name);
+    if (MOD_CLASS_KEYS.has(cls)) throw Error('Mod-provided MpClasses entry refused (not documented by CyberMP): ' + cls);
+  }
+
   let stopped = false;
   let version = null, versionStatus = client ? 'unresolved' : 'unavailable';
-  const probes = (Array.isArray(versionProbes) && versionProbes.length ? versionProbes : [['GetSystemRequestsHandler','GetGameVersion']])
-    .map(p => Object.freeze(Array.from(p, nativeName)));
+  // Default probe (versionProbes null): new mp.game.inkMenuScenario().GetSystemRequestsHandler().GetGameVersion(), vanilla
+  // members only (client-types inkMenuScenario/inkISystemRequestsHandler; Codeware merely calls GetSystemRequestsHandler in
+  // scripts/UI/inkSystemRequestsHandler.reds and adds only fields to the handler, scripts/Base/Addons/inkISystemRequestsHandler.reds).
+  // The Codeware static ScriptGameInstance.GetSystemRequestsHandler stays refused. No documented CyberMP API returns the game
+  // version, so the probe is host-gated. An embedder array replaces the default ([] = no probe); each chain starts at
+  // ScriptGameInstance and its first step is checked against MOD_GETTERS. Nothing resolved -> status 'failed'.
+  const defaultProbe = versionProbes === null || versionProbes === undefined;
+  if (!defaultProbe && !Array.isArray(versionProbes)) throw Error('Invalid game version probes');
+  const probes = (defaultProbe ? [] : versionProbes).map(p => {
+    if (!Array.isArray(p) || !p.length || p.length > 8) throw Error('Invalid game version probe');
+    const chain = Object.freeze(Array.from(p, nativeName));
+    if (chain[0].startsWith('Get')) modGetter(chain[0].slice(3));
+    return chain;
+  });
   const gameVersion = Object.freeze({
     get: () => version,
     status: () => versionStatus,
@@ -107,11 +165,22 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       if (version) return version;
       requireStage(LOADED);
       let raw = null;
-      for (const chain of probes) {
+      if (defaultProbe) {
         try {
-          // Host-gated: a game script method reached through the documented generic native access
-          // (https://docs.cyber.mp/reference/client/working-with-game-natives/), not a CyberMP-specific API; CyberMP's
-          // page for extended__inkISystemRequestsHandler lists only StartMainMenu. Missing/failing -> status 'failed'.
+          if (typeof game?.inkMenuScenario !== 'function') throw Error('CyberMP API unavailable: inkMenuScenario');
+          // new mp.game.X() constructors of MpClasses: https://docs.cyber.mp/reference/client/api/global/mpclient/
+          const scenario = new game.inkMenuScenario();
+          // Vanilla inkMenuScenario.GetSystemRequestsHandler and inkISystemRequestsHandler.GetGameVersion (client-types), DOC.natives
+          const handler = syncResult(call(scenario, 'GetSystemRequestsHandler', [], DOC.natives));
+          if (!hostRef(handler)) throw Error('Unexpected host result: GetSystemRequestsHandler');
+          const v = syncResult(call(handler, 'GetGameVersion', [], DOC.natives));
+          if (typeof v === 'string' && v.length && v.length <= 64) raw = v;
+        } catch (_) { /* default probe missing or failed: 'failed' unless an embedder chain answers */ }
+      }
+      for (const chain of raw === null ? probes : []) {
+        try {
+          // Embedder-supplied chain: ScriptGameInstance getters and game script methods reached through the documented
+          // generic native access (https://docs.cyber.mp/reference/client/working-with-game-natives/). Missing/failing -> 'failed'.
           let owner = game?.ScriptGameInstance;
           for (const step of chain) owner = syncResult(call(owner, step, [], DOC.natives));
           if (typeof owner === 'string' && owner.length && owner.length <= 64) { raw = owner; break; }
@@ -148,7 +217,7 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     systemUpdate: client && has(mp, 'setTick') && has(mp, 'clearTick'),
     launchParameters: client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
     tweakDB: client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
-    gameVersion: client ? 'deferred' : false
+    gameVersion: client && (probes.length > 0 || (defaultProbe && typeof game?.inkMenuScenario === 'function')) ? 'deferred' : false
   });
 
   // Cleanup tracking: a manual unregister also removes its entry from entry.cleanups.
@@ -321,7 +390,14 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     if (!has(hashing, 'Murmur3_32')) throw Error('Hashing unavailable');
     return hashing.Murmur3_32(typeName); // TweakDB-inl.hpp: CreateTDBRecord(aBaseMurmur3 = Murmur3 of record type name).
   };
-  const undocumented = ['AddQuery','ReplaceQuery','HasQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','GetDefaultFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'];
+  const undocumented = ['AddQuery','ReplaceQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'];
+  // GetDefaultFlatValue: SDK default-constructor values from src/engine-layouts.js FlatValues (pure, both sides), not values
+  // read from the game (TweakDB::defaultValues is process memory). Without that module it throws, never guesses.
+  const defaultFlat = has(flatValues, 'GetDefaultFlatValue') ? flatValues.GetDefaultFlatValue : null;
+  const getDefaultFlatValue = typeName => {
+    if (!defaultFlat) throw Error('TweakDB.GetDefaultFlatValue unavailable: engine layouts not bundled');
+    return defaultFlat(typeName);
+  };
   const SAVE_HOOKS = ['OnGameSave','OnGameLoad','OnGamePaused','OnGameResumed','OnStreamingWorldLoaded','OnBeforeGameSave','OnAfterGameSave','OnGameRestored','OnGamePrepared','IsSavingLocked'];
   const SYSTEM_HOOKS = ['OnInitialize','OnWorldAttached','OnAfterWorldAttach','OnBeforeWorldDetach','OnWorldDetached','OnAfterWorldDetach','OnUninitialize','OnUpdate'];
   const updateConstants = {UpdateTickGroup, UpdateBucketEnum, UpdateBucketMask, UpdateBucketStage};
@@ -331,10 +407,12 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     const tweak = {Get:deny, RecordBaseHash:n => { requireActive(); return recordBaseHash(n); }};
     for (const n of ['GetFlatValue','GetValue','TryGetValue','GetRecord','TryGetRecord','GetRecordsByType','Query','TryQuery','CreateRecord','UpdateRecord','SetFlat','SetFlats','SetFlatNoUpdate']) tweak[n] = deny;
     for (const n of undocumented) tweak[n] = () => { throw Error('TweakDB.' + n + ' unavailable: not documented by CyberMP'); };
+    tweak.HasQuery = deny;
+    tweak.GetDefaultFlatValue = n => { requireActive(); return getDefaultFlatValue(n); };
     const launch = () => { throw Error('LaunchParameters are client-only on CyberMP'); };
     return Object.freeze({
       side, capabilities,
-      ExecuteGlobalFunction:deny, ExecuteFunction:deny, GetClass:deny, New:deny,
+      ExecuteGlobalFunction:deny, ExecuteFunction:deny, ExecuteStaticFunction:deny, GetClass:deny, New:deny,
       ScriptGameInstance:Object.freeze({Get:deny, GetSystem:deny, GetSingleton:deny}),
       Variant:Object.freeze({ToVariant:deny, FromVariant:deny,
         Local:(t, v) => { requireActive(); return makeLocalVariant(t, v); },
@@ -368,16 +446,20 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     }
     function ExecuteFunction(target, name, ...args) {
       gate(LOADED); nativeName(name);
-      // Static calls through mp.game.<Class> are not documented by CyberMP: blocked.
-      if (typeof target === 'string') throw Error('ExecuteFunction(className) unavailable: static class calls not documented by CyberMP');
+      // Static calls on mp.game.<Class> (MpClasses: https://docs.cyber.mp/reference/client/api/global/mpclient/) go through
+      // ExecuteStaticFunction in src/natives-classes.js, which checks them against the client-types 2.7.1 catalog.
+      if (typeof target === 'string') throw Error('ExecuteFunction(className): use ExecuteStaticFunction for static class calls');
       if (!hostRef(target)) throw Error('Expected host object');
       if (target === game) throw Error('Use ExecuteGlobalFunction for mp.game members');
+      refuseModTarget(target, name);
       // Instance methods on host objects (e.g. player.GetEntityID()): https://docs.cyber.mp/reference/client/working-with-game-natives/
       return syncResult(call(target, name, args, DOC.natives));
     }
-    // JS constructors and class objects under mp.game are not documented by CyberMP: blocked, never guessed.
-    function GetClass() { live(); throw Error('GetClass unavailable: not documented by CyberMP'); }
-    function New() { live(); throw Error('New unavailable: not documented by CyberMP'); }
+    // Class objects and constructors under mp.game are documented (MpClasses, new mp.game.X(...) in the guides); they are
+    // served by src/natives-classes.js. core.js replaces these placeholders; they only throw when that module is not wired.
+    function ExecuteStaticFunction() { live(); throw Error('ExecuteStaticFunction unavailable: natives-classes not wired'); }
+    function GetClass() { live(); throw Error('GetClass unavailable: natives-classes not wired'); }
+    function New() { live(); throw Error('New unavailable: natives-classes not wired'); }
     const sgi = Object.freeze({
       Get() {
         gate(LOADED);
@@ -386,7 +468,7 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
         return s;
       },
       GetSystem(name) {
-        gate(LOADED); nativeName(name);
+        gate(LOADED); nativeName(name); modGetter(name);
         const s = game?.ScriptGameInstance;
         // ScriptGameInstance.Get<Name>(): https://docs.cyber.mp/reference/client/working-with-game-natives/
         // No getSingleton fallback: a class singleton is not a GameInstance system (use GetSingleton explicitly).
@@ -464,7 +546,7 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       live();
       if (!def || typeof def !== 'object') throw Error('Invalid IGameSystem definition');
       for (const k of Object.keys(def)) {
-        if (SAVE_HOOKS.includes(k)) throw Error('IGameSystem save/pause hooks unavailable on CyberMP');
+        if (SAVE_HOOKS.includes(k)) throw Error('IGameSystem save/pause hooks are not GameSystem members (OnStreamingWorldLoaded, OnGamePaused/OnGameResumed and IsSavingLocked: sdk.facades.saveHooks; save/restore hooks blocked)');
         if (!SYSTEM_HOOKS.includes(k) && k !== 'tickGroup') throw Error('Unknown IGameSystem member: ' + k);
       }
       const hooks = {};
@@ -562,6 +644,14 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       GetRecordsByType: typeName => tweakCall('getRecords', [typeName]),
       Query: id => tweakCall('query', [id]),
       TryQuery: id => tryCall('query', id),
+      // HasQuery from the documented query(): a non-empty result proves the query exists. An empty or failed result cannot
+      // tell an empty query from a missing one, so it throws instead of answering false (no setQuery/hasQuery in CyberMP).
+      HasQuery(id) {
+        const r = tweakCall('query', [id]);
+        if (!Array.isArray(r)) throw Error('Unexpected host result: query');
+        if (r.length) return true;
+        throw Error('TweakDB.HasQuery unknown: query returned no ids (empty or missing query)');
+      },
       CreateRecord(id, typeOrValue) { if (typeof typeOrValue !== 'string' || !typeOrValue.length) throw Error('Expected record type or source path'); return tweakCall('createRecord', [id, typeOrValue]); },
       UpdateRecord: id => tweakCall('updateRecord', [id]),
       SetFlat: (id, value) => tweakCall('setFlat', [id, value]),
@@ -570,12 +660,13 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
       RecordBaseHash: n => { live(); return recordBaseHash(n); }
     };
     for (const n of undocumented) tweak[n] = () => { throw Error('TweakDB.' + n + ' unavailable: not documented by CyberMP'); };
+    tweak.GetDefaultFlatValue = n => { live(); return getDefaultFlatValue(n); };
     tweak.Get = () => { gate(TWEAK); if (!hostRef(tdb())) throw Error('CyberMP API unavailable: TweakDB'); return frozenTweak; };
     const frozenTweak = Object.freeze(tweak);
 
     return Object.freeze({
       side, capabilities,
-      ExecuteGlobalFunction, ExecuteFunction, GetClass, New,
+      ExecuteGlobalFunction, ExecuteFunction, ExecuteStaticFunction, GetClass, New,
       ScriptGameInstance:sgi, Variant:variant,
       RegisterNativeFunction: spec => register(spec, true),
       RegisterClassFunction: spec => register(spec, false),

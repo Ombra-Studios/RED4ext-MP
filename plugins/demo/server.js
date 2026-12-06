@@ -1,6 +1,6 @@
 // Build-time module expression; never downloaded or executed from the network.
 ({
-  Query:()=>({id:"demo_server",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.2.0",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_core",minVersion:"0.2.0",maxVersionExclusive:"0.3.0"}],minRuntimeVersion:"0.2.0",side:"server",requiresCapabilities:["services","rpc"]}),
+  Query:()=>({id:"demo_server",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.3.0",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_core",minVersion:"0.3.0",maxVersionExclusive:"0.4.0"}],minRuntimeVersion:"0.3.0",side:"server",requiresCapabilities:["services","rpc"]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){

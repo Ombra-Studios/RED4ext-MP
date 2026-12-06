@@ -1,7 +1,8 @@
 // Local RED4ext-shaped RTTI system (CRTTISystem facade). Pure JS: no host calls, no engine memory.
-// Everything registered here is invisible to REDengine; engine type lookups return null like upstream nullptr.
+// Everything registered here is invisible to REDengine; engine type lookups return null like upstream nullptr, except the
+// read-only engine enum (src/native-enums.js) and, when bundled, engine class metadata views (src/native-classes.js).
 // Upstream reference: RED4ext.SDK include/RED4ext/{RTTISystem,RTTITypes,RTTI/IType,Scripting/*,Dump/Reflection}.hpp
-function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
+function createRttiRegistry({hashing = null, engineEnums = null, engineClasses = null, limits} = {}) {
   const lim = {types: 2048, functions: 2048, properties: 256, depth: 8, params: 32, arrayLength: 4096, nodes: 65536};
   if (limits !== undefined) {
     if (!limits || typeof limits !== "object") throw Error("Invalid RTTI limits");
@@ -167,6 +168,21 @@ function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
     } catch (_) { return null; }
     engineCache.set(name, rec);
     return rec;
+  }
+  // Engine class/bitfield metadata (RED4extMPNativeClasses.TypeOf, opt-in at build). Read-only frozen views with
+  // IsEngine: true; Construct/GetValue and friends throw there. Only exact engine names; never part of compound types.
+  function engineClass(name, rtti) {
+    if (!engineClasses || typeof engineClasses.TypeOf !== "function" || !validName(name)) return null;
+    let v = null;
+    try { v = engineClasses.TypeOf(name); } catch (_) { v = null; }
+    if (!v || typeof v.GetType !== "function" || typeof v.GetName !== "function" || v.GetName() !== name) return null;
+    return rtti === undefined || v.GetType() === rtti ? v : null;
+  }
+  function engineClassByAlias(alias, rtti) {
+    if (!engineClasses || typeof engineClasses.get !== "function" || !validName(alias)) return null;
+    let e = null;
+    try { e = engineClasses.get(alias); } catch (_) { e = null; }
+    return e && e.alias === alias && typeof e.name === "string" ? engineClass(e.name, rtti) : null;
   }
   function permitted(ctx, rec) {
     const dep = rec;
@@ -725,7 +741,7 @@ function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
     if (extra) throw Error("Unknown descriptor field: " + extra);
     const existing = types.get(desc.name);
     if (existing) throw Error(existing.builtin ? "Built-in type: " + desc.name : "Type already registered by " + existing.owner + ": " + desc.name);
-    if (engineEnum(desc.name)) throw Error("Engine type name: " + desc.name);
+    if (engineEnum(desc.name) || engineClass(desc.name)) throw Error("Engine type name: " + desc.name);
     if (localTypes().length >= lim.types) throw Error("Type registry limit reached");
     // Only an id this same plugin reserved through GetNextId (and has not used yet) is accepted.
     if (asyncId !== undefined && (!Number.isSafeInteger(asyncId) || reservedIds.get(asyncId) !== ctx || byAsync.has(asyncId))) throw Error("Invalid async id");
@@ -959,16 +975,16 @@ function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
     const opts = (a, b) => typeof a === "function" || a === undefined || a === null ? {filter: a ?? null, scriptedOnly: !!b} : (record(a, "options"), {filter: a.filter ?? null, scriptedOnly: !!a.scriptedOnly, includeEngine: !!a.includeEngine});
     const asClass = x => { const r = typeof x === "string" ? types.get(x) : recOf.get(x); return r && r.kind === "class" && !r.dead ? r : null; };
     const getEnum = n => { const r = lookupType(n); return r && r.kind === "enum" ? r.pub : null; };
-    const getClass = n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "class" ? classView(r, ctx) : null; };
+    const getClass = n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "class" ? classView(r, ctx) : engineClass(n, ERTTIType.Class); };
     return {
       ERTTIType,
-      GetType: n => { const r = lookupType(n); return r ? pub(r, ctx) : null; },
+      GetType: n => { const r = lookupType(n); return r ? pub(r, ctx) : engineClass(n); },
       GetTypeByAsyncId: id => { const r = byAsync.get(id); return r ? pub(r, ctx) : null; },
       GetClass: getClass,
-      GetClassByScriptName: n => typeof n === "string" ? getClass(toNative(n)) : null,
+      GetClassByScriptName: n => typeof n === "string" ? getClass(toNative(n)) ?? engineClassByAlias(n, ERTTIType.Class) : null,
       GetEnum: getEnum,
       GetEnumByScriptName: n => typeof n === "string" ? getEnum(toNative(n)) : null,
-      GetBitfield: n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "bitfield" ? r.pub : null; },
+      GetBitfield: n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "bitfield" ? r.pub : engineClass(n, ERTTIType.BitField); },
       GetFunction: n => { const f = typeof n === "string" ? functions.get(n) : null; return f ? fnView(f, ctx) : null; },
       GetFunctionByHash: h => {
         if (!hashFn) throw Error("CName hashing unavailable");

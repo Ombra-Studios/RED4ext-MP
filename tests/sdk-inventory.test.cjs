@@ -54,7 +54,7 @@ test('summary figures in COMPATIBILITY.md, README.md and CHANGELOG.md match the 
   assert.ok(row[2].startsWith(totals['real'] + ' real, ' + totals['adaptat'] + ' adaptat, ' + totals['controlat de gazdă'] + ' controlat de gazdă; ' + totals['blocat'] + ' blocate'), row[2]);
   assert.ok(read('README.md').includes('aproximativ ' + percent + '% (' + covered + ' din ' + items.length + ' de elemente inventariate; cele ' + totals['blocat'] + ' blocate'));
   assert.ok(read('docs/CHANGELOG.md').includes('RED4ext.SDK: ' + covered + ' din ' + items.length + ' (≈ ' + percent + '%), ' + totals['blocat'] + ' de elemente blocate'));
-  for (const stale of ['116 din 148', '≈ 78%', '13 din 14']) {
+  for (const stale of ['116 din 148', '≈ 78%', '13 din 14', '110 din 153', '≈ 72%']) {
     for (const f of ['docs/COMPATIBILITY.md', 'README.md', 'docs/CHANGELOG.md']) assert.ok(!read(f).includes(stale), f + ' still says ' + stale);
   }
 });
@@ -70,7 +70,8 @@ test('the full inventory and the blocked list in COMPATIBILITY.md are exactly th
 });
 
 test('per-module coverage tables list exactly the inventory items of that module', () => {
-  for (const doc of ['SDK-VALUES.md', 'HASHING.md', 'SDK-CONTAINERS.md', 'NATIVE-ENUMS.md', 'RTTI-REGISTRY.md', 'GAME-NATIVES.md']) {
+  for (const doc of ['SDK-VALUES.md', 'HASHING.md', 'SDK-CONTAINERS.md', 'NATIVE-ENUMS.md', 'RTTI-REGISTRY.md', 'GAME-NATIVES.md',
+    'GAME-FACADES.md', 'CATALOGS.md', 'BUILD-TOOLS.md']) {
     const rows = tableAfter(read('docs/' + doc), /^#{2,3} Acoperire\b/);
     const actual = rows.map(r => [idOf(r[0]), kindOf(r[1])]).sort();
     const expected = items.filter(i => i.doc === doc).map(i => [i.id, i.classification]).sort();
@@ -85,14 +86,33 @@ test('every operation the code throws "unavailable" for is a blocked inventory i
   const m = /const undocumented = \[([^\]]+)\]/.exec(natives);
   assert.ok(m, 'undocumented TweakDB list');
   const ops = [...m[1].matchAll(/'([A-Za-z]+)'/g)].map(x => x[1]);
-  assert.ok(ops.length >= 12);
+  assert.ok(ops.length >= 10); // v0.3.0: GetDefaultFlatValue (src/engine-layouts.js FlatValues) and HasQuery (over query()) left the list
   for (const op of ops) assert.ok(blockedCovers.has(op), 'TweakDB.' + op + ' throws unavailable but is not blocked in the inventory');
-  for (const op of ['GetClass', 'New', 'ExecuteFunction(className)', 'DeferredDataBuffer', 'Trace']) assert.ok(blockedCovers.has(op), op);
-  assert.match(natives, /GetClass unavailable: not documented by CyberMP/);
-  assert.match(natives, /New unavailable: not documented by CyberMP/);
+  for (const op of ['ExecuteFunction(systemClassName)', 'ExecuteFunction(modClassName)', 'New(modClassName)', 'CStackFrame', 'DeferredDataBuffer',
+    'physicsQueryFilter', 'CBaseEngine::Terminate(exitStatus)', 'CreateFlatValue', 'PostLoad']) assert.ok(blockedCovers.has(op), op);
+  // v0.3.0: the class/constructor placeholders in game-natives.js only throw when src/natives-classes.js is not wired.
+  assert.match(natives, /GetClass unavailable: natives-classes not wired/);
+  assert.match(natives, /New unavailable: natives-classes not wired/);
+  assert.doesNotMatch(natives, /static class calls not documented by CyberMP/);
+  const classes = read('src/natives-classes.js'), facades = read('src/game-facades.js');
+  assert.match(classes, /CStackFrame unavailable: script VM frames are not accessible on CyberMP/);
+  assert.match(classes, /Mod-provided MpClasses entry refused/);
+  // v0.3.0: Terminate (client) and the pause hooks reach inkISystemRequestsHandler through a new inkMenuScenario; the exit
+  // status and the save/restore hooks stay refused.
+  assert.ok(facades.includes("Error('Terminate exit status unavailable: ExitGame takes none')"), 'exit status refusal');
+  assert.ok(facades.includes("unavailable: CyberMP documents no save/restore event"), 'save/restore hook refusal');
+  assert.match(facades, /call\(scenario, 'GetSystemRequestsHandler', \[\], DOC\.natives\)/);
+  assert.match(natives, /throw Error\('TweakDB\.HasQuery unknown: query returned no ids/);
+  assert.match(read('src/engine-layouts.js'), /CreateFlatValue unavailable/);
   assert.match(read('src/sdk-containers.js'), /DeferredDataBuffer unavailable/);
   // Generic "unavailable" throw sites in the documented modules must not be classified real.
-  for (const id of ['sdk.buffer.DeferredDataBuffer', 'sdk.natives.GetClass', 'sdk.natives.New', 'sdk.physics.Trace', 'sdk.meta.Common'])
+  for (const id of ['sdk.buffer.DeferredDataBuffer', 'sdk.natives.ExecuteStaticFunction.SystemEntries', 'sdk.natives.ExecuteStaticFunction.ModEntries',
+    'sdk.scripting.StackFrame', 'sdk.physics.Trace.QueryFilter', 'sdk.gameengine.Terminate.ExitStatus', 'sdk.tweakdb.Queries',
+    'sdk.tweakdb.FlatValues.Create', 'sdk.meta.Common'])
+    assert.equal(items.find(i => i.id === id)?.classification, 'blocat', id);
+  // Out of scope: memory, TLS, CResource, packages, DeferredDataBuffer and the experimental items stay blocked.
+  for (const id of ['sdk.mem.Allocator', 'sdk.mem.Pools', 'sdk.mem.NewDelete', 'sdk.mem.Vault', 'sdk.tls.TLS', 'sdk.resource.CResource', 'sdk.package.Package',
+    'sdk.tweakdb.Flats', 'sdk.tweakdb.RemoveRecord', 'sdk.resource.LoadAsync', 'sdk.resource.Token'])
     assert.equal(items.find(i => i.id === id)?.classification, 'blocat', id);
 });
 
@@ -109,9 +129,14 @@ test('plugin API v1 and loader L1–L12 summaries match their tables', () => {
   const summary = tableAfter(compat, /^## Rezumat/);
   assert.equal(summary[0][2], v['real'] + ' real, ' + v['adaptat'] + ' adaptat, ' + v['controlat de gazdă'] + ' controlat de gazdă, ' + v['blocat'] + ' blocat');
   assert.equal(v1.find(r => r[0] === '`Supports`')[2], 'adaptat');
-  // Host-gated: a game method reached through the documented generic native access, never a CyberMP-specific API.
-  assert.match(v1.find(r => r[0] === '`Sdk.runtime`')[2], /^controlat de gazdă \(sondă prin accesul generic documentat la nativele jocului\)$/);
+  // Host-gated: the default probe reads GetGameVersion() through new mp.game.inkMenuScenario().GetSystemRequestsHandler()
+  // (vanilla members); no documented CyberMP API returns the game version. The Codeware getter stays refused as a probe.
+  assert.match(v1.find(r => r[0] === '`Sdk.runtime`')[2], /^controlat de gazdă \(sondă vanilla prin inkMenuScenario\)$/);
   assert.equal(items.find(i => i.id === 'sdk.natives.GameVersion')?.classification, 'controlat de gazdă');
+  const natives = read('src/game-natives.js');
+  assert.match(natives, /const defaultProbe = versionProbes === null \|\| versionProbes === undefined;/, 'default version probe');
+  assert.match(natives, /call\(handler, 'GetGameVersion', \[\], DOC\.natives\)/);
+  assert.doesNotMatch(natives, /\[\['GetSystemRequestsHandler','GetGameVersion'\]\]/);
   const loader = tableAfter(compat, /^## Loader$/);
   assert.deepEqual(loader.map(r => r[0]), Array.from({length: 12}, (_, i) => 'L' + (i + 1)));
   const l = count(loader.map(r => kindOf(r[3])));

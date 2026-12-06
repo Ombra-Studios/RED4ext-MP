@@ -1,4 +1,4 @@
-# RED4ext-MP v0.2.0 — Ombra-Net
+# RED4ext-MP v0.3.0 — Ombra-Net
 Port la nivel de sursă/API, fără DLL-uri, pentru CyberMP (cyber.mp).
 Nu este compilarea RED4ext originală și nici un loader binar universal.
 API MP v1 rămâne la nivel de sursă; vechile pluginuri JS pot fi păstrate în array-urile src. Hookurile returnează token începând cu v0.1.1.
@@ -9,10 +9,26 @@ API MP v1 rămâne la nivel de sursă; vechile pluginuri JS pot fi păstrate în
 3. În `server.toml`, păstrează toate resursele existente și adaugă `"red4ext_mp"` dacă nu exista deja.
 4. Repornește serverul și clientul CyberMP. Nu modifica DLL-urile, launcherul sau anti-cheat-ul.
 5. Verifică logul din server și consola F8: "Loaded server compatibility core", "Game loaded" și "Server status".
-6. Pentru rollback, oprește serverul și reinstalează resursa din v0.1.10.
+6. Pentru rollback, oprește serverul și reinstalează resursa din versiunea anterioară (v0.2.0).
 7. La prima pornire, serverul creează `data/red4ext_mp/config.toml` (valori implicite) și scrie logurile în `data/red4ext_mp/logs/`.
 
 Bundle-urile sunt generate în arhivă. Nu este necesar npm sau RED4ext original pe client.
+
+## Modificări v0.3.0
+
+API-ul de plugin v1 este acoperit 34 din 34 (`Sdk.runtime`, adică `sdk.runtimeVersion`, este controlat de gazdă, vezi mai jos), loaderul acoperă toate cele 12 funcții din lista L1–L12, iar RED4ext.SDK este acoperit în proporție de aproximativ 73% (113 din 155 de elemente inventariate; cele 42 blocate cer memoria procesului, API-uri nedocumentate sau membri adăugați de moduri). Mai multe elemente au fost împărțite în sub-elemente, ca partea deblocată și cea care rămâne blocată să fie numărate separat. Detalii: [matricea de compatibilitate](docs/COMPATIBILITY.md).
+
+- **Clase, apeluri statice și constructori** (`src/natives-classes.js`): premisa din v0.2.0 era greșită, CyberMP documentează obiectele-clasă sub `mp.game` (`MpClasses`) și constructorii JS (`new mp.game.Vector4(...)`). `sdk.natives.ExecuteStaticFunction`, `GetClass` și `New` funcționează acum pentru **clasele de script vanilla**, cu o listă permisă generată la build din `@cybermp/client-types@2.7.1` (`npm install`, apoi `npm run gen:mpclasses` înainte de `npm run build`). Fără catalog, apelurile aruncă și capabilitățile `classCatalog`, `staticCalls`, `constructors` rămân `false`. Clasele și staticele adăugate de Codeware, TweakXL și ArchiveXL sunt refuzate. `sdk.scripting.Stack` oferă partea `CStack`; `CStackFrame` rămâne blocat. [Detalii](docs/GAME-NATIVES.md#clase-apeluri-statice-și-constructori-srcnatives-classesjs).
+- **Fațade peste handle-urile jocului** (`sdk.facades`, `src/game-facades.js`): `physics.Trace` peste metodele vanilla `SyncRaycast*`, o vedere read-only `gameengine`, `gamesystem` (sisteme verificate cu `IsA`), `saveHooks` (`OnStreamingWorldLoaded`, `OnGamePaused`/`OnGameResumed`, `IsSavingLocked`, `IsGamePaused`), `entity`, `ink` și `serialization`. `Terminate` (doar pe client, cu opțiunea `allowTerminate`, fără cod de ieșire), `StartMainMenu` și hook-urile de pauză folosesc handler-ul de sistem obținut cu `new mp.game.inkMenuScenario().GetSystemRequestsHandler()` (membri vanilla); getter-ul adăugat de Codeware (`ScriptGameInstance.GetSystemRequestsHandler`) rămâne refuzat atât în `sdk.facades`, cât și în `sdk.natives`. [Detalii](docs/GAME-FACADES.md#handler-ul-de-sistem-inkisystemrequestshandler).
+- **Versiunea jocului**: sonda din v0.2.0 (`ScriptGameInstance.GetSystemRequestsHandler().GetGameVersion()`) începea cu același getter Codeware, deci a fost înlocuită. Sonda implicită citește acum `GetGameVersion()` pe handler-ul obținut din `new mp.game.inkMenuScenario()`, după `onGameLoaded`; `sdk.natives.GameVersion` și `Sdk.runtime` sunt controlate de gazdă. Dacă sonda eșuează, `sdk.runtimeVersion` și `sdk.runtimeFileVer` rămân `null`, iar pluginurile cu `runtime` specific rămân încărcate și în așteptare. `createRuntime({gameVersionProbes})` înlocuiește sonda (`[]` o dezactivează). [Detalii](docs/GAME-NATIVES.md#versiunea-jocului-gameversion).
+- **Cataloage** (`src/engine-layouts.js`, `src/native-classes.js`): `sdk.engineLayouts` (LocKey, CurveData, ScriptRef, Blob*, localizare), `sdk.natives.TweakDB.GetDefaultFlatValue` (valorile constructorilor din SDK, nu cele din joc) și, într-un build opt-in (`RED4EXT_MP_NATIVE_CLASSES=1`), metadatele celor 9.091 de tipuri generate (9.066 de clase, 25 de bitfield-uri) ca `sdk.nativeClasses` și în căutările `sdk.rttiSystem`. [Detalii](docs/CATALOGS.md).
+- **Unelte la build** (`src/script-report-model.js`, `src/resource-depot.js`): `sdk.scripting.ScriptReport` (port exact, alimentat la build) și `sdk.resourceDepot` (doar client) peste indexul arhivelor resursei (`npm run archive-index`). `CreateScripted` rămâne blocat; `npm run gen:scripted-types` este doar o unealtă de autor. [Detalii](docs/BUILD-TOOLS.md).
+- **Build**: fișierele de date opționale `build/mpclasses.json` și `build/archive-index.json` sunt validate, copiate la rădăcina resursei și declarate în `file[]`; `npm run verify` le acceptă. `mpclasses.json` este împachetat doar dacă poartă textul integral al licenței MIT a `@cybermp/client-types` (`licenseText`). Generatoarele nu scriu prin legături simbolice sau joncțiuni (`tools/safe-write.cjs`). Scripturi npm noi: `gen:mpclasses`, `archive-index`, `gen:scripted-types`, `gen:native-classes`.
+- **Capabilități noi** în `sdk.capabilities`: `nativeClasses`, `engineLayouts`, `localizedText`, `scriptReport`, `archiveIndex`, `classCatalog`, `staticCalls`, `constructors`, `scriptStack`, `physicsTrace`, `engineFacade`, `engineTerminate`, `gameSystemFacade`, `pauseEvents`, `streamingWorldLoaded`, `savingLock`, `entityFacade`, `inkWidgets`.
+- **`TweakDB.HasQuery`** (adaptat, peste `query()` documentat): întoarce `true` doar când query-ul are id-uri; un rezultat gol aruncă în loc să întoarcă `false`. `AddQuery`/`ReplaceQuery` rămân blocate.
+- Dimensiunea bundle-urilor: `client.js` 726.669 de octeți (de la 607.154, +19,7%; 206.122 cu gzip -9), `server.js` 722.555 de octeți (de la 614.955, +17,5%; 205.088 cu gzip -9). Un build opt-in cu clasele native (`RED4EXT_MP_NATIVE_CLASSES=1`) are ambele bundle-uri de aproximativ 1,48 MB. Datele mari (catalogul MpClasses, catalogul claselor native) nu intră în bundle-ul implicit.
+
+Pentru upgrade de la v0.2.0: `ExecuteFunction("Clasă", ...)` aruncă în continuare; folosește `sdk.natives.ExecuteStaticFunction`. Pluginurile care depind de `mp_client`/`mp_core` cu `maxVersionExclusive: "0.3.0"` trebuie actualizate.
 
 ## Modificări v0.2.0
 
@@ -130,6 +146,8 @@ npm test
 npm run scan -- "C:/Mods/PluginSource"
 npm run migrate -- "C:/Mods/PluginSource" example "C:/Mods/example-port"
 npm run script-report
+npm install && npm run gen:mpclasses   # opțional: catalogul MpClasses pentru ExecuteStaticFunction/GetClass/New
+npm run archive-index                  # opțional: indexul arhivelor pentru sdk.resourceDepot
 ```
 Scannerul este euristic: nu execută fișierele, nu este compilator și nu demonstrează compatibilitatea.
 Pluginurile JS sunt cod de încredere, nu sunt izolate ca securitate. Adaugă-le în `plugins/<id>/server.js` / `plugins/<id>/client.js` (sau în `plugins.json`), apoi rebuild.
@@ -179,5 +197,9 @@ Testele Node folosesc mock CyberMP; nu s-a executat într-un CyberMP real.
 - https://docs.cyber.mp/guides/client/lifecycle/
 - https://docs.cyber.mp/guides/resources/adding-resource-files/
 - https://docs.cyber.mp/guides/resources/exports/
+- https://docs.cyber.mp/guides/client/teleporting-player/
+- https://docs.cyber.mp/guides/client/spawning-player/
+- https://docs.cyber.mp/reference/client/api/global/mpresources/
+- https://www.npmjs.com/package/@cybermp/client-types (MIT; tipurile din care se generează catalogul MpClasses)
 
 RED4ext este proiectul Octavian Dima / contributors. Licența upstream este inclusă ca referință. Implementare independentă, neafiliată cu RED4ext sau CyberMP.

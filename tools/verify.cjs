@@ -8,7 +8,7 @@ function verify(root){
   if(!Array.isArray(info.files))throw Error('Invalid build-info.json');
   for(const entry of info.files){
     const p=entry.path;
-    if(typeof p!=='string'||!(/^(server\.js|client\.js|resource\.toml)$/.test(p)||/^assets\/[a-zA-Z0-9_ ./-]+\.(archive|xl|tweak|yaml|yml|redscripts?)$/i.test(p))||p.split('/').some(s=>!s||s==='.'||s==='..')||expected.has(p)||!Number.isSafeInteger(entry.size)||entry.size<0||!/^[a-f0-9]{64}$/.test(entry.sha256))throw Error('Invalid inventory entry: '+p);
+    if(typeof p!=='string'||!(/^(server\.js|client\.js|resource\.toml|mpclasses\.json|archive-index\.json)$/.test(p)||/^assets\/[a-zA-Z0-9_ ./-]+\.(archive|xl|tweak|yaml|yml|redscripts?)$/i.test(p))||p.split('/').some(s=>!s||s==='.'||s==='..')||expected.has(p)||!Number.isSafeInteger(entry.size)||entry.size<0||!/^[a-f0-9]{64}$/.test(entry.sha256))throw Error('Invalid inventory entry: '+p);
     expected.set(p,entry);
   }
   for(const p of ['server.js','client.js','resource.toml'])if(!expected.has(p))errors.push('Missing inventory entry: '+p);

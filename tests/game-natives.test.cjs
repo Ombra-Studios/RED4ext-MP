@@ -110,7 +110,7 @@ test('missing host functions throw CyberMP API unavailable', () => {
   assert.throws(() => api.Variant.ToVariant(1, 'Int32'), /CyberMP API unavailable: toVariant/);
   assert.throws(() => api.TweakDB.GetRecord('Items.X'), /CyberMP API unavailable: getRecord/);
   assert.throws(() => api.TweakDB.TryGetRecord('Items.X'), /CyberMP API unavailable: getRecord/);
-  assert.throws(() => api.New('Vector4'), /New unavailable: not documented by CyberMP/);
+  assert.throws(() => api.New('Vector4'), /New unavailable: natives-classes not wired/);
   assert.throws(() => api.SystemUpdate.Register(0, () => {}), /CyberMP API unavailable: setTick/);
   assert.throws(() => api.LaunchParameters.Get(), /CyberMP API unavailable: getLauncherSettingsJSON/);
   assert.throws(() => api.RegisterNativeFunction({className:'Stub', methodName:'Run', impl(){}}), /CyberMP API unavailable: override/);
@@ -139,18 +139,61 @@ test('ExecuteGlobalFunction refuses CyberMP helpers and namespace members', () =
   assert.equal(calls.length, 0);
 });
 
-test('ExecuteFunction calls instance methods; class paths are blocked as undocumented', () => {
+test('ExecuteFunction calls instance methods; class paths go to ExecuteStaticFunction (natives-classes)', () => {
   const {mp} = fakeMp();
   const {api} = setup({mp});
   const player = api.ExecuteGlobalFunction('GetPlayer');
   assert.equal(api.ExecuteFunction(player, 'GetEntityID'), 42);
-  assert.throws(() => api.ExecuteFunction('Vector4', 'Static'), /static class calls not documented by CyberMP/);
+  assert.throws(() => api.ExecuteFunction('Vector4', 'Static'), /use ExecuteStaticFunction for static class calls/);
   assert.throws(() => api.ExecuteFunction(null, 'X'), /Expected host object/);
   assert.throws(() => api.ExecuteFunction(7, 'X'), /Expected host object/);
   assert.throws(() => api.ExecuteFunction(player, 'Missing'), /CyberMP API unavailable: Missing/);
   assert.throws(() => api.ExecuteFunction(player, 'constructor'), /Invalid native name/);
-  assert.throws(() => api.New('Vector4', {x:1}), /New unavailable: not documented by CyberMP/);
-  assert.throws(() => api.GetClass('Vector4'), /GetClass unavailable: not documented by CyberMP/);
+  // Placeholders: core.js replaces them with src/natives-classes.js; unwired they throw, never guess.
+  assert.throws(() => api.New('Vector4', {x:1}), /New unavailable: natives-classes not wired/);
+  assert.throws(() => api.GetClass('Vector4'), /GetClass unavailable: natives-classes not wired/);
+  assert.throws(() => api.ExecuteStaticFunction('Vector4', 'EmptyVector'), /ExecuteStaticFunction unavailable: natives-classes not wired/);
+});
+
+test('mod-provided members are refused in sdk.natives before any host call (GetSystem and ExecuteFunction)', () => {
+  const touched = [];
+  const spy = (n, v = {}) => () => { touched.push(n); return v; };
+  const handler = {ExitGame: spy('ExitGame'), StartMainMenu: spy('StartMainMenu')};
+  const TweakXL = {Reload: spy('Reload')}, TDBI = {GetFlat: spy('GetFlat'), GetLocKeyRecord: spy('GetLocKeyRecord', 1)};
+  const {mp} = fakeMp({game:{ScriptGameInstance:{GetStatsSystem: spy('GetStatsSystem', {kind:'stats'}),
+    GetSystemRequestsHandler: spy('GetSystemRequestsHandler', handler), GetResourceDepot: spy('GetResourceDepot'), GetInkSystem: spy('GetInkSystem')},
+    TweakXL, gamedataTweakDBInterface: TDBI}});
+  const {api} = setup({mp});
+  for (const n of ['SystemRequestsHandler','ResourceDepot','InkSystem','CallbackSystem','DynamicEntitySystem','ScriptableServiceContainer'])
+    assert.throws(() => api.ScriptGameInstance.GetSystem(n), new RegExp('Mod-provided getter refused \\(not documented by CyberMP\\): ScriptGameInstance\\.Get' + n + '$'));
+  const sgi = mp.game.ScriptGameInstance;
+  for (const n of ['GetSystemRequestsHandler','GetResourceDepot','GetInkSystem'])
+    assert.throws(() => api.ExecuteFunction(sgi, n), new RegExp('Mod-provided static refused \\(not documented by CyberMP\\): ScriptGameInstance\\.' + n + '$'));
+  assert.throws(() => api.ExecuteFunction(TweakXL, 'Reload'), /Mod-provided MpClasses entry refused \(not documented by CyberMP\): TweakXL/);
+  assert.throws(() => api.ExecuteFunction(TDBI, 'GetFlat', 'x'), /Mod-provided static refused \(not documented by CyberMP\): gamedataTweakDBInterface.GetFlat/);
+  assert.deepEqual(touched, [], 'no host member was called');
+  // Vanilla members on the same objects still work.
+  assert.deepEqual({...api.ExecuteFunction(sgi, 'GetStatsSystem')}, {kind:'stats'});
+  assert.equal(api.ExecuteFunction(TDBI, 'GetLocKeyRecord'), 1);
+  assert.deepEqual({...api.ScriptGameInstance.GetSystem('StatsSystem')}, {kind:'stats'});
+  assert.deepEqual(touched, ['GetStatsSystem', 'GetLocKeyRecord', 'GetStatsSystem']);
+});
+
+test('the sdk.natives refusal lists cover every MOD_STATICS/MOD_CLASSES entry of tools/gen-mpclasses-catalog.cjs', () => {
+  const gen = require('../tools/gen-mpclasses-catalog.cjs');
+  let calls = 0;
+  const hit = () => { calls++; return 1; };
+  const game = {};
+  for (const [, , cls, names] of gen.MOD_STATICS) { game[cls] = game[cls] || {}; for (const n of names.split(' ')) game[cls][n] = hit; }
+  const classes = gen.MOD_CLASSES.flatMap(r => r[2].split(' '));
+  for (const cls of classes) game[cls] = {Any: hit};
+  const {api} = setup({mp:fakeMp({game}).mp});
+  for (const [, , cls, names] of gen.MOD_STATICS) for (const n of names.split(' '))
+    assert.throws(() => api.ExecuteFunction(game[cls], n), /Mod-provided static refused/, cls + '.' + n);
+  for (const cls of classes) assert.throws(() => api.ExecuteFunction(game[cls], 'Any'), /Mod-provided MpClasses entry refused/, cls);
+  for (const n of gen.MOD_STATICS.filter(r => r[2] === 'ScriptGameInstance').flatMap(r => r[3].split(' ')))
+    assert.throws(() => api.ScriptGameInstance.GetSystem(n.slice(3)), /Mod-provided getter refused/, n);
+  assert.equal(calls, 0);
 });
 
 test('GetSystem uses only ScriptGameInstance getters; GetSingleton is explicit', () => {
@@ -323,7 +366,7 @@ test('GameSystem maps lifecycle and rejects save/pause hooks', () => {
   const {mp, ticks} = fakeMp();
   const s = setup({mp, stages:[]});
   for (const hook of ['OnGameSave','OnGameLoad','OnGamePaused','OnGameResumed','OnStreamingWorldLoaded'])
-    assert.throws(() => s.api.GameSystem.Define({[hook]() {}}), /IGameSystem save\/pause hooks unavailable on CyberMP/);
+    assert.throws(() => s.api.GameSystem.Define({[hook]() {}}), /IGameSystem save\/pause hooks are not GameSystem members/);
   assert.throws(() => s.api.GameSystem.Define({Foo() {}}), /Unknown IGameSystem member/);
   assert.throws(() => s.api.GameSystem.Define({OnInitialize: async () => {}}), /Invalid synchronous/);
   const log = [];
@@ -436,14 +479,65 @@ test('TweakDB facade: documented ops, Try variants, stage gate, undocumented ops
   assert.throws(() => T.SetFlats('Items.A', 'x'), /Expected array/);
   assert.equal(T.SetFlats('Items.A', [1]), true);
   assert.throws(() => T.GetRecord(123), /record path/);
-  for (const op of ['AddQuery','ReplaceQuery','HasQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','GetDefaultFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'])
+  for (const op of ['AddQuery','ReplaceQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'])
     assert.throws(() => T[op]('x'), new RegExp('TweakDB.' + op + ' unavailable: not documented'));
+  // HasQuery over the documented query(): true only on a non-empty result, otherwise it throws (never false).
+  assert.equal(T.HasQuery('Query.Weapons'), true);
+  const q = r => { const m = fakeMp(); m.mp.game.TweakDB.query = () => r; const t = setup({mp:m.mp, stages:['onTweak']}); return () => t.api.TweakDB.HasQuery('Query.X'); };
+  assert.throws(q([]), /TweakDB.HasQuery unknown: query returned no ids/);
+  assert.throws(q(null), /Unexpected host result: query/);
+  assert.throws(q('x'), /Unexpected host result: query/);
+  assert.throws(() => T.HasQuery(''), /record path/);
+  assert.throws(() => setup({mp:fakeMp().mp, stages:[]}).api.TweakDB.HasQuery('Query.X'), /not ready/);
+  // GetDefaultFlatValue comes from src/engine-layouts.js FlatValues (core.js wiring); without it, it throws.
+  assert.throws(() => T.GetDefaultFlatValue('Bool'), /GetDefaultFlatValue unavailable: engine layouts not bundled/);
   assert.equal(T.RecordBaseHash('gamedataItem_Record'), murmur3('gamedataItem_Record'));
   assert.equal(s.natives.capabilities.tweakDB, true);
 });
 
+// Default probe: new mp.game.inkMenuScenario().GetSystemRequestsHandler().GetGameVersion() (vanilla members). The Codeware
+// getter ScriptGameInstance.GetSystemRequestsHandler is never called. Other tests pass an embedder chain over a synthetic getter.
+const PROBE = [['GetVersionSource','GetGameVersion']];
+test('game version: default probe through a new inkMenuScenario, the Codeware getter is never called and is refused as a probe', () => {
+  let touched = 0, scenarios = 0;
+  const mp = fakeMp({game:{ScriptGameInstance:{GetSystemRequestsHandler:() => { touched++; return {GetGameVersion:() => '2.50'}; }}}}).mp;
+  const d = setup({mp});
+  assert.equal(d.natives.capabilities.gameVersion, false, 'no inkMenuScenario constructor');
+  assert.equal(d.natives.gameVersion.resolve(), null);
+  assert.equal(d.natives.gameVersion.status(), 'failed');
+  assert.equal(d.natives.diagnostics().capabilities.gameVersion, false);
+  assert.equal(touched, 0);
+  const scenario = handler => function inkMenuScenario() { scenarios++; this.GetSystemRequestsHandler = () => handler; };
+  const ok = setup({mp:fakeMp({game:{inkMenuScenario:scenario({GetGameVersion:() => '2.31'}), ScriptGameInstance:{GetSystemRequestsHandler:() => { touched++; return null; }}}}).mp, stages:['onTweak','onInit']});
+  assert.equal(ok.natives.capabilities.gameVersion, 'deferred');
+  assert.throws(() => ok.natives.gameVersion.resolve(), /not ready/);
+  assert.equal(scenarios, 0, 'no host access before the world loads');
+  ok.dispatch('onGameLoaded');
+  assert.equal(ok.natives.gameVersion.resolve().patch, '2.31');
+  assert.equal(ok.natives.gameVersion.status(), 'resolved');
+  assert.equal(scenarios, 1);
+  for (const handler of [null, {}, {GetGameVersion:() => 231}, {GetGameVersion:() => ''}, {GetGameVersion:() => Promise.resolve('2.31')}]) {
+    const f = setup({mp:fakeMp({game:{inkMenuScenario:scenario(handler)}}).mp});
+    assert.equal(f.natives.gameVersion.resolve(), null);
+    assert.equal(f.natives.gameVersion.status(), 'failed');
+  }
+  // An embedder array replaces the default probe; [] disables it.
+  const off = setup({mp:fakeMp({game:{inkMenuScenario:scenario({GetGameVersion:() => '2.31'})}}).mp, versionProbes:[]});
+  assert.equal(off.natives.capabilities.gameVersion, false);
+  assert.equal(off.natives.gameVersion.resolve(), null);
+  assert.throws(() => setup({mp, versionProbes:'x'}), /Invalid game version probes/);
+  assert.equal(touched, 0);
+  assert.throws(() => setup({mp, versionProbes:[['GetSystemRequestsHandler','GetGameVersion']]}), /Mod-provided getter refused/);
+  assert.throws(() => setup({mp, versionProbes:[[]]}), /Invalid game version probe/);
+  assert.throws(() => setup({mp, versionProbes:['GetX']}), /Invalid game version probe/);
+  assert.throws(() => setup({mp, versionProbes:[['constructor']]}), /Invalid native name/);
+  assert.equal(touched, 0);
+});
+
 test('game version: resolve, unknown, missing natives, diagnostics', () => {
-  const withVersion = v => fakeMp({game:{ScriptGameInstance:{GetSystemRequestsHandler:() => ({GetGameVersion:() => v})}}}).mp;
+  const withVersion = v => fakeMp({game:{ScriptGameInstance:{GetVersionSource:() => ({GetGameVersion:() => v})}}}).mp;
+  const setup0 = setup;
+  { const setup = o => setup0({versionProbes:PROBE, ...o});
   const a = setup({mp:withVersion('2.50')});
   assert.equal(a.natives.capabilities.gameVersion, 'deferred');
   assert.equal(a.natives.gameVersion.get(), null);
@@ -469,10 +563,11 @@ test('game version: resolve, unknown, missing natives, diagnostics', () => {
   assert.equal(injected.natives.gameVersion.resolve().fileVer.revision, 57301);
   const probes = setup({mp:fakeMp({game:{ScriptGameInstance:{GetX:() => ({GetV:() => '2.31'})}}}).mp, versionProbes:[['Missing'], ['GetX','GetV']]});
   assert.equal(probes.natives.gameVersion.resolve().fileVer.build, 80);
+  }
 });
 
 test('game version evaluate matrix (PluginSystem.cpp + App.cpp rules)', () => {
-  const at = v => { const s = setup({mp:fakeMp({game:{ScriptGameInstance:{GetSystemRequestsHandler:() => ({GetGameVersion:() => v})}}}).mp}); s.natives.gameVersion.resolve(); return s.natives.gameVersion; };
+  const at = v => { const s = setup({mp:fakeMp({game:{ScriptGameInstance:{GetVersionSource:() => ({GetGameVersion:() => v})}}}).mp, versionProbes:PROBE}); s.natives.gameVersion.resolve(); return s.natives.gameVersion; };
   const gv = at('2.50');
   const IND = {major:65535, minor:65535, build:65535, revision:65535};
   assert.deepEqual({...gv.evaluate(IND)}, {compatible:true, reason:'runtime independent'});
@@ -506,8 +601,8 @@ test('capabilities are frozen and reflect the host', () => {
 test('integration with sdk-values FindRuntimeByPatch and hashing Murmur3_32 when those modules are present', {skip:!['sdk-values.js','hashing.js'].every(f => fs.existsSync(path.join(project, 'src', f)))}, () => {
   const src = ['core.js','sdk-values.js','hashing.js'].map(f => fs.readFileSync(path.join(project, 'src', f), 'utf8')).join('\n');
   const {values, hashing} = vm.runInNewContext(src + '\n({values:createSdkValues(RED4extMP.versions), hashing:RED4extMPHashing})', {console});
-  const mp = fakeMp({game:{ScriptGameInstance:{GetSystemRequestsHandler:() => ({GetGameVersion:() => '2.12 Hotfix 1'})}}}).mp;
-  const s = setup({mp, values, hashing});
+  const mp = fakeMp({game:{ScriptGameInstance:{GetVersionSource:() => ({GetGameVersion:() => '2.12 Hotfix 1'})}}}).mp;
+  const s = setup({mp, values, hashing, versionProbes:PROBE});
   const r = s.natives.gameVersion.resolve();
   assert.deepEqual({...r.fileVer}, {major:3, minor:0, build:76, revision:64179});
   assert.equal(s.api.TweakDB.RecordBaseHash('gamedataItem_Record'), murmur3('gamedataItem_Record'));

@@ -22,6 +22,13 @@ pentru citire (`IsEngine: true`), iar valorile lor sunt exacte: `actualSize` est
 Un enum `int8_t` respinge deci 200 sau 1000. O intrare cu lățime necunoscută sau contradictorie
 nu este ghicită: `GetEnum` întoarce `null` pentru ea.
 
+Din v0.3.0 există o a doua excepție, **doar într-un build opt-in** (`RED4EXT_MP_NATIVE_CLASSES=1`, vezi
+[CATALOGS](CATALOGS.md)): metadatele claselor și bitfield-urilor generate (`engineClasses`, din
+`RED4extMPNativeClasses`). `GetType`, `GetClass`, `GetBitfield` și `GetClassByScriptName` (după alias)
+întorc atunci vederi înghețate cu `IsEngine: true`; `Construct`, `CreateInstance` și `GetValue` aruncă.
+Clasele motorului nu intră în tipurile compuse (`handle:gameObject` rămâne `null`) și nu pot fi
+înregistrate local (`Engine type name`). În bundle-ul implicit, căutările claselor motorului întorc `null`, ca înainte.
+
 Expunerea unei funcții locale către Redscript nu se face aici. Ea trece prin pachetul
 `game-natives` și prin suprascrierile documentate
 (https://docs.cyber.mp/guides/client/overrides/).
@@ -192,7 +199,7 @@ Elementele din [inventarul SDK](sdk-inventory.json) documentate aici (verificate
 | Id | Clasificare | Observație |
 |---|---|---|
 | `sdk.rtti.Get` | adaptat | fațada locală, nu singletonul motorului |
-| `sdk.rtti.TypeLookup` | adaptat | tipurile motorului întorc null |
+| `sdk.rtti.TypeLookup` | adaptat | tipurile motorului întorc null, cu excepția enumerărilor și, în build-ul opt-in, a vederilor de metadate ale claselor |
 | `sdk.rtti.FunctionLookup` | adaptat | — |
 | `sdk.rtti.Enumeration` | adaptat | — |
 | `sdk.rtti.RegisterType` | adaptat | invizibil pentru motor |

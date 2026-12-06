@@ -191,7 +191,7 @@ test('built module demo and resource exports work across mock client/server',asy
  for(const [side,mp] of [['server',n.server],['client',n.client]])vm.runInNewContext(fs.readFileSync(path.join(base,side+'.js'),'utf8'),{mp,console:log,setTimeout,clearTimeout});
  stages.tweak();stages.init();stages.load.forEach(f=>f());
  await new Promise(resolve=>setImmediate(resolve));
- assert.equal(serverExports.getVersion(),'0.2.0');assert.equal(clientExports.getVersion(),'0.2.0');
+ assert.equal(serverExports.getVersion(),'0.3.0');assert.equal(clientExports.getVersion(),'0.3.0');
  assert.equal(serverExports.getCapabilities().namedHooks,false);assert.equal(clientExports.getCapabilities().gameLifecycle,true);assert.equal(clientExports.getDiagnostics().stages.length,3);
  assert.ok(serverExports.listPlugins().some(p=>p.id==='demo_server'));
  assert.ok(clientExports.listPlugins().some(p=>p.id==='demo_client'));
@@ -495,4 +495,40 @@ test('poll scheduler refreshes and removes scheduled work on unsubscribe',async(
   await new Promise(resolve=>setImmediate(resolve));assert.equal(calls,1);assert.equal(w.Get().n,1);assert.equal(timers.size,1);
   pause();assert.equal(timers.size,0);
  }finally{rt.stop();}
+});
+
+test('build packages opt-in data files and the native class catalog only when asked, and verify accepts them',()=>{
+ const os=require('node:os'),cp=require('node:child_process'),{verify}=require('../tools/verify.cjs');const folder=fs.mkdtempSync(path.join(os.tmpdir(),'red4ext-data-'));
+ try{
+  for(const dir of ['src','tools'])fs.cpSync(path.join(__dirname,'..',dir),path.join(folder,dir),{recursive:true});
+  fs.copyFileSync(path.join(__dirname,'..','package.json'),path.join(folder,'package.json'));
+  fs.mkdirSync(path.join(folder,'assets'));fs.writeFileSync(path.join(folder,'assets.json'),'[]');fs.writeFileSync(path.join(folder,'plugins.json'),'{}');
+  const run=(env={})=>cp.spawnSync(process.execPath,[path.join(folder,'tools','build.cjs')],{encoding:'utf8',env:{...process.env,RED4EXT_MP_NATIVE_CLASSES:'',...env}});
+  const out=p=>path.join(folder,'resources','red4ext_mp',p);
+  let r=run();assert.equal(r.status,0,r.stderr);
+  let client=fs.readFileSync(out('client.js'),'utf8');
+  assert.ok(client.includes('const packagedData = [];'));assert.ok(client.includes('const buildOptions = {"nativeClasses":false};'));
+  assert.ok(!client.includes('RED4extMPNativeClasses = '));assert.ok(client.includes('function createResourceDepot'));
+  assert.ok(!fs.readFileSync(out('server.js'),'utf8').includes('function createResourceDepot'));
+  fs.mkdirSync(path.join(folder,'build'));
+  // The catalog must carry the package's MIT license text (copyright line and permission notice) to be packaged.
+  const licenseText='Copyright (c) 2025 CyberMP and its contributors\n\nPermission is hereby granted, free of charge, to any person ...\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.';
+  const cat={format:2,source:'@cybermp/client-types',version:'2.7.1',license:'MIT',rows:[['Vector4',-1,0,'','']]};
+  fs.writeFileSync(path.join(folder,'build','mpclasses.json'),JSON.stringify(cat));
+  r=run();assert.notEqual(r.status,0);assert.match(r.stderr,/Unexpected data file format/);
+  fs.writeFileSync(path.join(folder,'build','mpclasses.json'),JSON.stringify({...cat,licenseText}));
+  r=run({RED4EXT_MP_NATIVE_CLASSES:'1'});assert.equal(r.status,0,r.stderr);
+  assert.match(fs.readFileSync(out('mpclasses.json'),'utf8'),/Permission is hereby granted/);
+  client=fs.readFileSync(out('client.js'),'utf8');
+  assert.ok(client.includes('const packagedData = ["mpclasses.json"];'));assert.ok(client.includes('"nativeClasses":true'));
+  assert.ok(client.indexOf('RED4extMPNativeClasses = ')>client.indexOf('RED4extMPNativeEnums = '));
+  assert.match(fs.readFileSync(out('resource.toml'),'utf8'),/file = \["\.\/mpclasses\.json"\]/);
+  assert.equal(verify(folder).ok,true);
+  fs.writeFileSync(path.join(folder,'build','mpclasses.json'),JSON.stringify({format:1}));
+  r=run();assert.notEqual(r.status,0);assert.match(r.stderr,/Unexpected data file format/);
+  assert.notEqual(run({RED4EXT_MP_NATIVE_CLASSES:'yes'}).status,0);
+  fs.rmSync(path.join(folder,'build'),{recursive:true});
+  r=run();assert.equal(r.status,0,r.stderr);assert.equal(fs.existsSync(out('mpclasses.json')),false); // stale data file removed
+  assert.equal(verify(folder).ok,true);
+ }finally{fs.rmSync(folder,{recursive:true,force:true});}
 });

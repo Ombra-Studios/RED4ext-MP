@@ -1,6 +1,6 @@
 {
   "name": "red4ext-mp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "build": "node tools/build.cjs",
@@ -9,6 +9,13 @@
     "verify": "node tools/verify.cjs",
     "migrate": "node tools/migrate.cjs",
     "script-report": "node tools/script-report.cjs",
-    "discover": "node tools/discover-plugins.cjs"
+    "discover": "node tools/discover-plugins.cjs",
+    "gen:mpclasses": "node tools/gen-mpclasses-catalog.cjs --out build/mpclasses.json",
+    "archive-index": "node tools/archive-index.cjs --out build/archive-index.json",
+    "gen:scripted-types": "node tools/gen-scripted-types.cjs",
+    "gen:native-classes": "node tools/gen-native-classes.cjs"
+  },
+  "devDependencies": {
+    "@cybermp/client-types": "2.7.1"
   }
 }

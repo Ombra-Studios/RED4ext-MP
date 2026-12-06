@@ -8,8 +8,9 @@ Fișierul este **generat**; nu se editează manual. Clasificare: `sdk.generated.
 ### Ce se exportă și ce nu
 - Se exportă doar enumerările: numele motorului (RTTI), tipul subiacent (dimensiune, semn),
   aliasurile `using` și membrii în ordinea declarării.
-- Layout-urile claselor și structurilor (offseturi, dimensiuni, câmpuri) **rămân blocate**:
-  nu există acces la memoria procesului, deci nu au o utilizare corectă în acest port.
+- Clasele și structurile generate sunt tratate separat, în [CATALOGS](CATALOGS.md): metadatele lor
+  (nume, părinți, câmpuri, dimensiuni informative) sunt un catalog opt-in la build, iar instanțele și
+  layout-ul în memorie rămân blocate (nu există acces la memoria procesului).
 - Numele membrilor sunt identificatorii C++ din SDK (de ex. `_480x270`), care pot diferi de
   numele afișate de scripturi când generatorul SDK a trebuit să-i facă identificatori valizi.
 
@@ -81,4 +82,3 @@ Elementele din [inventarul SDK](sdk-inventory.json) documentate aici (verificate
 | Id | Clasificare | Observație |
 |---|---|---|
 | `sdk.generated.Enums` | real | 1098 de enumerări |
-| `sdk.generated.Classes` | blocat | ≈ 9.100 de layout-uri; fără valoare executabilă fără memorie |

@@ -27,7 +27,7 @@ Tabelul `RuntimeVersionList` păstrează ordinea din antet: fiecare intrare are 
 
 `FindRuntimeByPatch` acceptă doar forme care corespund unu-la-unu unei chei: `2.12`, `2.12 Hotfix 1` (fără diferență între majuscule și minuscule) sau cheia însăși. Formele `2.1`, `2.12a` sau patch-uri necunoscute întorc `null`; antetul nu definește aceste nume, deci portul nu ghicește.
 
-**Detectarea versiunii jocului nu se face aici.** Tabelul este doar date; potrivirea cu jocul care rulează aparține pachetului `game-natives` (condiționat de gazdă).
+**Detectarea versiunii jocului nu se face aici.** Tabelul este doar date; potrivirea cu jocul care rulează aparține pachetului `game-natives`, unde este blocată în resursa livrată: nicio cale documentată nu dă versiunea jocului (vezi [GAME-NATIVES](GAME-NATIVES.md#versiunea-jocului-gameversion)).
 
 ## SemVer și FileVer
 
@@ -88,7 +88,7 @@ Următoarele funcții nu au corespondent în antetele RED4ext.SDK. Sunt adăugat
 
 ## Fizică: doar valori
 
-`PhysicsTrace.TraceResult(fields)` și `PhysicsTrace.FilterData(fields)` validează forme cu numele câmpurilor din `physicsTraceResult.hpp` și `physicsFilterData.hpp`; câmpurile omise primesc valoarea zero a structurii. `customFilterData` (un `Handle` nativ) poate fi doar `null`. **Executarea unui trace nu este disponibilă**: CyberMP nu documentează niciun API de interogare fizică, iar `PhysicsTrace.Trace()` aruncă o eroare explicită. Trace-ul este numărat ca **blocat**; doar formele valorilor sunt numărate separat (adaptat).
+`PhysicsTrace.TraceResult(fields)` și `PhysicsTrace.FilterData(fields)` validează forme cu numele câmpurilor din `physicsTraceResult.hpp` și `physicsFilterData.hpp`; câmpurile omise primesc valoarea zero a structurii. `customFilterData` (un `Handle` nativ) poate fi doar `null`. **Executarea unui trace nu este disponibilă aici**: `PhysicsTrace.Trace()` din `sdk.values` aruncă o eroare explicită, pentru că acest modul nu atinge gazda. Din v0.3.0, trace-ul propriu-zis este `sdk.facades.physics.Trace`, peste metodele vanilla `SyncRaycastByCollisionGroup/Preset` ([GAME-FACADES](GAME-FACADES.md#physicstracestart-end-filter)); acolo este numărat elementul `sdk.physics.Trace`. Formele valorilor sunt numărate aici (adaptat).
 
 ## Utilitare
 
@@ -118,7 +118,6 @@ Următoarele funcții nu au corespondent în antetele RED4ext.SDK. Sunt adăugat
 | `sdk.time.GameTime` | real | |
 | `sdk.time.EngineTime` | real | doar câmpul `ticks`; operațiile sunt ajutoare ale portului |
 | `sdk.physics.TraceResultShape` | adaptat | forme de valori `TraceResult`/`FilterData`; `customFilterData` doar `null` |
-| `sdk.physics.Trace` | blocat | CyberMP nu documentează niciun API de interogare fizică |
 | `sdk.utils.Align` | real | `AlignUp`/`AlignDown` din `Utils.hpp` |
 | `sdk.meta.Common` | blocat | macro-uri de compilare și metaprogramare C++ (`Common.hpp`, `Meta.hpp`), fără echivalent fără layout binar |
 

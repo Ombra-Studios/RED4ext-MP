@@ -1,6 +1,6 @@
 // Register ported client plugins here. Native calls stay on the game client.
 const plugins = [{
-  Query:()=>({id:"mp_client",name:"RED4ext-MP Client",author:"Ombra-Net",version:"0.2.0",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
+  Query:()=>({id:"mp_client",name:"RED4ext-MP Client",author:"Ombra-Net",version:"0.3.0",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){

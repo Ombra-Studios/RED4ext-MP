@@ -1,4 +1,4 @@
-# Matrice de compatibilitate v0.2.0
+# Matrice de compatibilitate v0.3.0
 
 Clasificări folosite: **real** (face același lucru ca upstream), **adaptat** (echivalent onest, diferențele sunt documentate), **controlat de gazdă** (cod real peste un API CyberMP documentat, cu un indicator de capabilitate fals când funcția lipsește), **blocat** (aruncă o eroare clară „unavailable” sau nu există echivalent). Nimic nu întoarce succes fără să fi făcut operația.
 
@@ -8,7 +8,7 @@ Clasificări folosite: **real** (face același lucru ca upstream), **adaptat** (
 |---|---|---|
 | API-ul de plugin v1 | **34 din 34** | 2 real, 28 adaptat, 4 controlat de gazdă, 0 blocat |
 | Loaderul (lista L1–L12) | **12 din 12** | 2 real, 10 adaptat, 0 blocat; vezi tabelul „Loader” |
-| RED4ext.SDK (138 de elemente inventariate) | 94 din 138 (≈ 68%) | 30 real, 54 adaptat, 10 controlat de gazdă; 44 blocate (memoria procesului, ABI binar, interne ale motorului, API-uri CyberMP nedocumentate) |
+| RED4ext.SDK (155 de elemente inventariate) | 113 din 155 (≈ 73%) | 30 real, 68 adaptat, 15 controlat de gazdă; 42 blocate (memoria procesului, ABI binar, interne ale motorului, API-uri CyberMP nedocumentate, membri adăugați de moduri) |
 
 SDK-ul nu poate ajunge la 100%: elementele blocate cer acces la memoria procesului, relocări de adrese sau API-uri pe care docs.cyber.mp nu le documentează. Inventarul complet al SDK-ului (ID, clasificare, ce acoperă) este în [`sdk-inventory.json`](sdk-inventory.json) și în tabelul de mai jos; `tests/sdk-inventory.test.cjs` verifică numerele din acest rezumat, din `README.md` și din `CHANGELOG.md`, tabelele de mai jos și tabelele per modul față de acel fișier.
 
@@ -19,7 +19,7 @@ SDK-ul nu poate ajunge la 100%: elementele blocate cer acces la memoria procesul
 | `Supports` | opțional: fără `Supports`, API 1 este presupus, cu avertisment (upstream, `PluginSystem::CreatePlugin`, nu tratează un modul fără `Supports` ca plugin); acceptă 0 (`COMPAT_0`) și 1 | adaptat |
 | `Query` | obiect returnat sau completarea schiței `PluginInfo`; câmpurile sunt citite o singură dată | real |
 | `Main` | opțional; `Load`/`Unload` în ordinea `PluginSystem`; `false`/excepție la `Load` descarcă pluginul | real |
-| `Sdk.runtime` | numele echivalent este `sdk.runtimeVersion`, deoarece `sdk.runtime` păstrează contractul v0.1 (`"CyberMP"`, aceeași valoare ca `sdk.host`). `sdk.runtimeVersion` este un accesor cu forma upstream (`const SemVer*`): versiunea de produs a jocului după `onGameLoaded` (client), după regula din `Runtime.hpp` (2.50 → 2.5.0); `null` înainte, pentru hotfixuri (versiunea de produs SemVer nu este documentată) și pe server. `FileVer`-ul jocului (cu care se compară `PluginInfo.runtime`) este în extensia MP `sdk.runtimeFileVer`. Sursa este sonda `ScriptGameInstance.GetSystemRequestsHandler().GetGameVersion()`: o metodă de script a jocului apelată prin accesul generic la nativele jocului, documentat de CyberMP (https://docs.cyber.mp/reference/client/working-with-game-natives/), **nu un API specific CyberMP** (pagina CyberMP a clasei listează doar `StartMainMenu`). Dacă gazda nu expune metoda, starea devine `failed`, `diagnostics().gameVersion.capabilities.gameVersion` rămâne `false`, iar `sdk.runtimeVersion` rămâne `null` toată sesiunea | controlat de gazdă (sondă prin accesul generic documentat la nativele jocului) |
+| `Sdk.runtime` | numele echivalent este `sdk.runtimeVersion`, deoarece `sdk.runtime` păstrează contractul v0.1 (`"CyberMP"`, aceeași valoare ca `sdk.host`). `sdk.runtimeVersion` are forma upstream (`const SemVer*`), iar extensia MP `sdk.runtimeFileVer` dă `FileVer`-ul. Nicio pagină docs.cyber.mp nu oferă versiunea jocului; sonda implicită citește, după `onGameLoaded`, `new mp.game.inkMenuScenario().GetSystemRequestsHandler().GetGameVersion()`: constructor MpClasses documentat și membri vanilla (`inkMenuScenario.GetSystemRequestsHandler` și `inkISystemRequestsHandler.GetGameVersion` din `@cybermp/client-types@2.7.1`; Codeware doar apelează primul în `scripts/UI/inkSystemRequestsHandler.reds` și adaugă numai câmpuri handler-ului). Getter-ul Codeware `ScriptGameInstance.GetSystemRequestsHandler` rămâne refuzat. Regula din `Runtime.hpp` (2.50 → 2.5.0; `null` pentru hotfixuri și pe server) se aplică rezultatului; dacă sonda lipsește sau eșuează, starea este `failed` și valorile rămân `null`. `createRuntime({gameVersionProbes})` înlocuiește sonda implicită (`[]` o dezactivează) | controlat de gazdă (sondă vanilla prin inkMenuScenario) |
 | `Logger` (24: `Trace`…`Critical` × simplu/`F`/`W`/`WF`) | server cu `fs`: fișier rotit per plugin + consolă, filtrate de `logging.level`; altfel consolă; subset `printf` pentru valori JS | adaptat |
 | `Hooking.Attach` | țintă `{className, methodName, mode}` peste `mp.game.observeBefore/observeAfter/override`; `original` ca obiect-suport; întoarce token | controlat de gazdă |
 | `Hooking.Detach` | după token sau după țintă (toate hook-urile pluginului acolo); la descărcarea pluginului toate hook-urile lui sunt eliberate | controlat de gazdă |
@@ -38,7 +38,7 @@ Adresele (`Attach`/`Detach` cu număr) aruncă `Address-based ... unavailable`: 
 | L3 | `plugins.ignored` | după ID (sau `id` static, înainte de `Supports`/`Query`) și la build după numele directorului | adaptat | idem |
 | L4 | Verificarea `Supports` / versiunea API | interval `[0, 1]`, ca upstream; abatere: un modul fără `Supports` este acceptat cu API 1 presupus și un avertisment (upstream nu îl tratează ca plugin) | adaptat | [PLUGIN-LOADER](PLUGIN-LOADER.md) |
 | L5 | Validarea `PluginInfo` (nume, autor, versiune, SDK minim 0.5.0) | ca upstream, cu avertismente MP pentru câmpuri lipsă | adaptat | idem |
-| L6 | Verificarea runtime-ului jocului | client: amânată la `onGameLoaded`, apoi descărcare târzie, pe baza sondei de versiune controlate de gazdă (vezi `Sdk.runtime`); dacă versiunea rămâne necunoscută, pluginurile non-`independent` rămân în așteptare; server: doar `independent` | adaptat (amânat; depinde de sonda controlată de gazdă) | idem |
+| L6 | Verificarea runtime-ului jocului | client: amânată la `onGameLoaded`, apoi descărcare târzie, după versiunea citită de sonda implicită (vezi `Sdk.runtime`) sau de sondele integratorului; dacă versiunea rămâne necunoscută, pluginurile non-`independent` rămân încărcate și în așteptare (nu se presupune nimic); server: doar `independent` | adaptat (amânat; depinde de sonda controlată de gazdă) | idem |
 | L7 | Ordinea după dependențe, cicluri, versiuni | izolare per plugin; dependenții unui plugin omis sunt omiși | adaptat | idem |
 | L8 | `Main(Load)` cu izolare | un plugin eșuat primește `Main(Unload)` și este descărcat singur, cu tot ce a înregistrat (hook-uri, stream-uri, tipuri, servicii) | real | idem |
 | L9 | Descărcarea la oprire | ordine inversă, `Main(Unload)` apoi curățările | real | idem |
@@ -71,14 +71,16 @@ Aceste componente ale `src/dll` nu sunt funcții ale loaderului vizibile pluginu
 | Zonă SDK | RED4ext-MP | Clasificare | Document |
 |---|---|---|---|
 | Hashing: FNV1a32/64, CRC32, Murmur3, CName, TweakDBID, NodeRef, ResourcePath, TagList | `sdk.hashing` | real (CNamePool: adaptat / controlat de gazdă; `ResourceReference`: adaptat, încărcarea aruncă) | [HASHING](HASHING.md) |
-| Versiuni, enumerări, tipuri valoare, matematică, timp, `Align` | `sdk.values` | real (cu excepțiile din tabel; `sdk.physics.Trace` și `sdk.meta.Common`: blocat) | [SDK-VALUES](SDK-VALUES.md) |
+| Versiuni, enumerări, tipuri valoare, matematică, timp, `Align` | `sdk.values` | real (cu excepțiile din tabel; `sdk.meta.Common`: blocat) | [SDK-VALUES](SDK-VALUES.md) |
 | Containere, șiruri, buffere, handle-uri, sincronizare, JobQueue, stream-uri | `sdk.containers`, `sdk.jobs`, `sdk.fileStreams` | adaptat (`DeferredDataBuffer`: blocat) | [SDK-CONTAINERS](SDK-CONTAINERS.md) |
-| Enumerările generate (1098) | `sdk.nativeEnums` | real (layout-urile claselor generate: blocat) | [NATIVE-ENUMS](NATIVE-ENUMS.md) |
-| `CRTTISystem` local (clase, enumerări, bitfield-uri, funcții, apeluri de înregistrare) | `sdk.rttiSystem` | adaptat (local, nevizibil pentru motor) | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
-| `ExecuteFunction`, `GetSystem`, `Variant`, `TweakDB`, `SystemUpdate`, `IGameSystem`, funcții native | `sdk.natives` | controlat de gazdă / adaptat (`GetClass`, `New`, apelurile statice, hook-urile de salvare și mutatorii TweakDB nedocumentați: blocat) | [GAME-NATIVES](GAME-NATIVES.md) |
-| Fizică: `Trace` | — | blocat (doar formele `TraceResult`/`FilterData`) | [SDK-VALUES](SDK-VALUES.md) |
+| Enumerările generate (1098) | `sdk.nativeEnums` | real | [NATIVE-ENUMS](NATIVE-ENUMS.md) |
+| Clasele generate (metadate, opt-in la build), layout-uri de valori ale motorului, `FlatValues` | `sdk.nativeClasses`, `sdk.engineLayouts` | adaptat (instanțele claselor, `BitSetDynamicBase`, `RenderProxyTransform`, `CreateFlatValue`: blocat) | [CATALOGS](CATALOGS.md) |
+| `CRTTISystem` local (clase, enumerări, bitfield-uri, funcții, apeluri de înregistrare) | `sdk.rttiSystem` | adaptat (local, nevizibil pentru motor; clasele motorului doar ca vederi de metadate în build-ul opt-in) | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
+| `ExecuteFunction`, apeluri statice, `GetClass`, `New`, `GetSystem`, `Variant`, `TweakDB`, `SystemUpdate`, `IGameSystem`, funcții native, `CStack` | `sdk.natives`, `sdk.scripting.Stack` | controlat de gazdă / adaptat (apelurile statice, `GetClass` și `New` doar pentru clase vanilla, cu catalogul MpClasses opt-in; intrările-sistem, clasele din moduri, `CStackFrame` și mutatorii TweakDB nedocumentați: blocat; `HasQuery`: adaptat) | [GAME-NATIVES](GAME-NATIVES.md) |
+| Fizică (`Trace`), `CGameEngine` (vedere read-only), interfețele `IGameSystem`, `OnStreamingWorldLoaded`/`IsSavingLocked`, `entEntity`, `inkWidget`, `ISerializable` | `sdk.facades` | adaptat / controlat de gazdă (`Terminate` pe client și pauza: controlat de gazdă; codul de ieșire, hook-urile de salvare, `physicsQueryFilter`, componentele Codeware, `PostLoad`: blocat) | [GAME-FACADES](GAME-FACADES.md) |
+| `ScriptReport`, `ResourceDepot` (indexul arhivelor resursei), `CreateScripted` | `sdk.scripting.ScriptReport`, `sdk.resourceDepot` | adaptat (`CreateScripted` și depozitul viu: blocat) | [BUILD-TOOLS](BUILD-TOOLS.md) |
 
-### Inventarul complet RED4ext.SDK (138)
+### Inventarul complet RED4ext.SDK (155)
 
 Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare element are un ID stabil; antetele `Detail/*` și ajutoarele interne sunt incluse în elementul pe care îl servesc.
 
@@ -94,7 +96,8 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.native.TweakDBID` | real | `TweakDBID` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.native.ItemID` | real | `ItemID` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.native.Opaque` | adaptat | `CDateTime`, `CGUID`, `CRUID`, `CRUIDRef`, `EditorObjectID` | [SDK-VALUES](SDK-VALUES.md) |
-| `sdk.native.EngineLayouts` | blocat | `LocalizationString`, `gamedataLocKeyWrapper`, `MessageResourcePath`, `RuntimeEntityRef`, `CurvePoint`, `CurveBuffer`, `CurveData`, `ScriptRef`, `BlobSpan`, `BlobView`, `BitSetDynamicBase`, `RenderProxyTransform` | — |
+| `sdk.native.EngineLayouts` | adaptat | `LocalizationString`, `gamedataLocKeyWrapper`, `MessageResourcePath`, `RuntimeEntityRef`, `CurvePoint`, `CurveBuffer`, `CurveData`, `ScriptRef`, `BlobSpan`, `BlobView` | [CATALOGS](CATALOGS.md) |
+| `sdk.native.EngineLayouts.Unported` | blocat | `BitSetDynamicBase`, `RenderProxyTransform` | [CATALOGS](CATALOGS.md) |
 | `sdk.math.Vectors` | real | `Vector2`, `Vector3`, `Vector4` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.math.Quaternion` | real | `Quaternion`, `EulerAngles` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.math.Transform` | real | `Transform` | [SDK-VALUES](SDK-VALUES.md) |
@@ -103,7 +106,8 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.time.GameTime` | real | `GameTime` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.time.EngineTime` | real | `EngineTime` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.physics.TraceResultShape` | adaptat | `physicsTraceResult`, `physicsFilterData` | [SDK-VALUES](SDK-VALUES.md) |
-| `sdk.physics.Trace` | blocat | `Trace` | [SDK-VALUES](SDK-VALUES.md) |
+| `sdk.physics.Trace` | adaptat | `Trace` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.physics.Trace.QueryFilter` | blocat | `physicsQueryFilter`, `QueryPreset`, `Overlap` | [GAME-FACADES](GAME-FACADES.md) |
 | `sdk.utils.Align` | real | `AlignUp`, `AlignDown` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.meta.Common` | blocat | `Common.hpp`, `Meta.hpp`, `InstanceType.hpp` | [SDK-VALUES](SDK-VALUES.md) |
 | `sdk.hashing.FNV1a32` | real | `FNV1a32` | [HASHING](HASHING.md) |
@@ -147,7 +151,8 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.io.MemoryStream` | adaptat | `BaseStream` | [SDK-CONTAINERS](SDK-CONTAINERS.md) |
 | `sdk.io.FileStream` | adaptat | `BaseStream (fișier)` | [SDK-CONTAINERS](SDK-CONTAINERS.md) |
 | `sdk.generated.Enums` | real | `Scripting/Natives/Generated/** enum class` | [NATIVE-ENUMS](NATIVE-ENUMS.md) |
-| `sdk.generated.Classes` | blocat | `Scripting/Natives/Generated/** struct` | [NATIVE-ENUMS](NATIVE-ENUMS.md) |
+| `sdk.generated.Classes` | adaptat | `Scripting/Natives/Generated/** struct (metadate)` | [CATALOGS](CATALOGS.md) |
+| `sdk.generated.Classes.Instances` | blocat | `Scripting/Natives/Generated/** struct (instanțe și layout în memorie)` | [CATALOGS](CATALOGS.md) |
 | `sdk.rtti.Get` | adaptat | `CRTTISystem::Get` | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
 | `sdk.rtti.TypeLookup` | adaptat | `GetType`, `GetTypeByAsyncId`, `GetClass`, `GetClassByScriptName`, `GetEnum`, `GetEnumByScriptName`, `GetBitfield` | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
 | `sdk.rtti.FunctionLookup` | adaptat | `GetFunction`, `GetFunctionByHash` | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
@@ -167,18 +172,22 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.rtti.IScriptable` | adaptat | `IScriptable` | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
 | `sdk.rtti.TTypedClass` | adaptat | `TTypedClass` | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
 | `sdk.rtti.Dump` | adaptat | `Dump/Reflection.hpp` | [RTTI-REGISTRY](RTTI-REGISTRY.md) |
-| `sdk.rtti.CreateScripted` | blocat | `CClass::CreateScripted` | — |
+| `sdk.rtti.CreateScripted` | blocat | `CClass::CreateScripted` | [BUILD-TOOLS](BUILD-TOOLS.md) |
 | `sdk.rtti.StringTable` | blocat | `StringTable` | — |
-| `sdk.serialization.ISerializable` | blocat | `ISerializable`, `PostLoadParams` | — |
-| `sdk.scripting.Stack` | blocat | `CStack`, `CStackFrame` | — |
+| `sdk.serialization.ISerializable` | adaptat | `ISerializable (GetClassName/IsA/IsExactlyA pe handle-uri vii)` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.serialization.ISerializable.PostLoad` | blocat | `PostLoadParams`, `PostLoad`, `Clone` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.scripting.Stack` | adaptat | `CStack` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.scripting.StackFrame` | blocat | `CStackFrame`, `CStackFrame::GetParameter` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.scripting.OpcodeHandlers` | blocat | `OpcodeHandlers` | — |
-| `sdk.scripting.ScriptReport` | blocat | `ScriptReport` | — |
+| `sdk.scripting.ScriptReport` | adaptat | `ScriptReport` | [BUILD-TOOLS](BUILD-TOOLS.md) |
 | `sdk.scripting.Script` | blocat | `Scripting/Script.hpp` | — |
 | `sdk.natives.ExecuteGlobalFunction` | controlat de gazdă | `ExecuteGlobalFunction` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.ExecuteFunction` | controlat de gazdă | `ExecuteFunction (instanță)` | [GAME-NATIVES](GAME-NATIVES.md) |
-| `sdk.natives.ExecuteStaticFunction` | blocat | `ExecuteFunction(className)` | [GAME-NATIVES](GAME-NATIVES.md) |
-| `sdk.natives.GetClass` | blocat | `GetClass` | [GAME-NATIVES](GAME-NATIVES.md) |
-| `sdk.natives.New` | blocat | `New` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.natives.ExecuteStaticFunction` | adaptat | `ExecuteFunction(className)` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.natives.ExecuteStaticFunction.SystemEntries` | blocat | `ExecuteFunction(systemClassName)` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.natives.ExecuteStaticFunction.ModEntries` | blocat | `ExecuteFunction(modClassName)`, `New(modClassName)` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.natives.GetClass` | adaptat | `GetClass` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.natives.New` | controlat de gazdă | `New` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.ScriptGameInstance` | controlat de gazdă | `ScriptGameInstance`, `GetSystem` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.GetSingleton` | controlat de gazdă | `GetSingleton` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.Variant` | controlat de gazdă | `Variant` | [GAME-NATIVES](GAME-NATIVES.md) |
@@ -187,16 +196,21 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.natives.SystemUpdate` | real | `UpdateTickGroup`, `UpdateBucketEnum`, `UpdateBucketMask`, `UpdateBucketStage` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.UpdateRegistrar` | adaptat | `UpdateRegistrar::Register` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.IGameSystem` | adaptat | `IGameSystem` | [GAME-NATIVES](GAME-NATIVES.md) |
-| `sdk.natives.IGameSystem.SaveHooks` | blocat | `OnGameSave`, `OnGameLoad`, `OnGamePaused`, `OnGameResumed`, `OnStreamingWorldLoaded`, `OnBeforeGameSave`, `OnAfterGameSave`, `OnGameRestored`, `OnGamePrepared`, `IsSavingLocked` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.natives.IGameSystem.SaveHooks` | adaptat | `OnStreamingWorldLoaded`, `IsSavingLocked` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.natives.IGameSystem.SaveHooks.Pause` | controlat de gazdă | `OnGamePaused`, `OnGameResumed` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.natives.IGameSystem.SaveHooks.SaveRestore` | blocat | `OnBeforeGameSave`, `OnAfterGameSave`, `OnGameRestored`, `OnGamePrepared` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.natives.IGameSystem.SaveHooks.Stream` | blocat | `OnGameSave`, `OnGameLoad` | [GAME-FACADES](GAME-FACADES.md) |
 | `sdk.natives.LaunchParameters` | adaptat | `LaunchParameters` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.natives.GameVersion` | controlat de gazdă | `detectarea versiunii jocului` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.tweakdb.Read` | controlat de gazdă | `GetFlatValue`, `GetValue`, `TryGetValue`, `GetRecord`, `TryGetRecord`, `GetRecordsByType`, `Query`, `TryQuery` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.tweakdb.Write` | controlat de gazdă | `CreateRecord`, `UpdateRecord`, `SetFlat`, `SetFlats`, `SetFlatNoUpdate` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.tweakdb.RecordBaseHash` | real | `CreateTDBRecord base hash` | [GAME-NATIVES](GAME-NATIVES.md) |
-| `sdk.tweakdb.Queries` | blocat | `AddQuery`, `ReplaceQuery`, `HasQuery` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.tweakdb.Queries` | blocat | `AddQuery`, `ReplaceQuery` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.tweakdb.Queries.Has` | adaptat | `HasQuery` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.tweakdb.Flats` | blocat | `AddFlat`, `AddFlats`, `RemoveFlat` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.tweakdb.RemoveRecord` | blocat | `RemoveRecord` | [GAME-NATIVES](GAME-NATIVES.md) |
-| `sdk.tweakdb.FlatValues` | blocat | `CreateFlatValue`, `GetDefaultFlatValue` | [GAME-NATIVES](GAME-NATIVES.md) |
+| `sdk.tweakdb.FlatValues` | adaptat | `GetDefaultFlatValue` | [CATALOGS](CATALOGS.md) |
+| `sdk.tweakdb.FlatValues.Create` | blocat | `CreateFlatValue` | [CATALOGS](CATALOGS.md) |
 | `sdk.tweakdb.GroupTag` | blocat | `AddGroupTag`, `ReplaceGroupTag`, `HasGroupTag` | [GAME-NATIVES](GAME-NATIVES.md) |
 | `sdk.gameapp.CGameApplication` | adaptat | `CGameApplication`, `CBaseGameApplication`, `CGameOptions` | [HOOKS-STATES-SCRIPTS](HOOKS-STATES-SCRIPTS.md) |
 | `sdk.mem.Allocator` | blocat | `Memory/Allocators.hpp`, `IAllocator` | — |
@@ -204,68 +218,71 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.mem.NewDelete` | blocat | `Memory/Utils.hpp` | — |
 | `sdk.mem.Vault` | blocat | `Memory/Vault.hpp` | — |
 | `sdk.tls.TLS` | blocat | `TLS` | — |
-| `sdk.gameengine` | blocat | `CGameEngine::Get`, `CBaseEngine`, `GameInstance` | — |
-| `sdk.gameengine.Terminate` | blocat | `CBaseEngine::Terminate` | — |
-| `sdk.gamesystem.Interfaces` | blocat | `IGameSystem (interfețe native)` | — |
+| `sdk.gameengine` | adaptat | `CGameEngine::Get (fațadă read-only)`, `GameInstance (handle opac)` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.gameengine.Internals` | blocat | `CBaseEngine (câmpuri: scripts*, terminating/exitStatus, hWnd)`, `CBaseEngine::TakeScreenshot`, `GameInstance::GetSystem(IType*)/systemInstances` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.gameengine.Terminate` | controlat de gazdă | `CBaseEngine::Terminate (client, fără cod de ieșire)` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.gameengine.Terminate.ExitStatus` | blocat | `CBaseEngine::Terminate(exitStatus)`, `Terminate pe server` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.gamesystem.Interfaces` | adaptat | `IGameSystem (părțile 1–2: mp.game, ScriptGameInstance.Get* verificat cu IsA, ScriptableSystemsContainer.Get)` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.gamesystem.Interfaces.PluginDefined` | blocat | `sisteme definite de plugin` | [GAME-FACADES](GAME-FACADES.md) |
 | `sdk.resource.LoadAsync` | blocat | `ResourceLoader::LoadAsync`, `ResourceRequest` | — |
 | `sdk.resource.Token` | blocat | `ResourceToken` | — |
-| `sdk.resource.Depot` | blocat | `ResourceDepot`, `Archive`, `ArchiveGroup` | — |
+| `sdk.resource.Depot.Index` | adaptat | `ResourceDepot (fațadă peste index)`, `Archive`, `ArchiveGroup` | [BUILD-TOOLS](BUILD-TOOLS.md) |
+| `sdk.resource.Depot.Live` | blocat | `ResourceDepot::RequestResource`, `GetAllocator`, `arhivele jocului și ale modurilor` | [BUILD-TOOLS](BUILD-TOOLS.md) |
 | `sdk.resource.Bank` | blocat | `ResourceBank`, `ResourceBankEntry`, `ResourceCacheEntry` | — |
 | `sdk.resource.CResource` | blocat | `CResource` | — |
 | `sdk.package.Package` | blocat | `PackageHeader`, `PackageReader`, `ObjectPackageReader`, `ObjectPackageExtractor` | — |
 | `sdk.reloc.Relocation` | blocat | `Relocation.hpp`, `Detail/AddressHashes.hpp` | — |
 | `sdk.reloc.UniversalRelocFunc` | blocat | `UniversalRelocFunc` | — |
-| `sdk.entity.Entity` | blocat | `entEntity` | — |
-| `sdk.ink.Widgets` | blocat | `inkWidget` | — |
+| `sdk.entity.Entity` | controlat de gazdă | `entEntity (fațadă de metode)` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.entity.Entity.Components` | blocat | `componente/template (Codeware)`, `FindEntityByID` | [GAME-FACADES](GAME-FACADES.md) |
+| `sdk.ink.Widgets` | controlat de gazdă | `inkWidget (24 de perechi Get*/Set*)` | [GAME-FACADES](GAME-FACADES.md) |
 | `sdk.world.Nodes` | blocat | `worldNode` | — |
 | `sdk.anim.Animation` | blocat | `anim*` | — |
 | `sdk.natives.Misc` | blocat | `Scripting/Natives (scrise manual)` | — |
 | `sdk.gpuapi` | blocat | `GpuApi/*` | — |
 | `sdk.rendering` | blocat | `Rendering/*` | — |
 
-### Elemente SDK blocate (44)
+### Elemente SDK blocate (42)
 
 | ID | Motiv |
 |---|---|
-| `sdk.native.EngineLayouts` | structuri cu pointeri sau layout de motor; fără memoria procesului nu au utilizare corectă |
-| `sdk.physics.Trace` | CyberMP nu documentează niciun API de interogare fizică |
+| `sdk.native.EngineLayouts.Unported` | BitSetDynamicBase nu are metode upstream; RenderProxyTransform cere un port WorldTransform care nu există |
+| `sdk.physics.Trace.QueryFilter` | fără cale documentată de construire a unui physicsQueryFilter |
 | `sdk.meta.Common` | macro-uri de compilare și metaprogramare C++, fără echivalent fără layout binar |
 | `sdk.buffer.DeferredDataBuffer` | CyberMP nu documentează IO de motor; Load/LoadAsync/LoadCopyAsync aruncă |
-| `sdk.generated.Classes` | ≈ 9.100 de layout-uri; fără valoare executabilă fără memorie |
-| `sdk.rtti.CreateScripted` | interne ale încărcătorului de scripturi; CyberMP nu oferă acces la runtime-ul de scripturi |
+| `sdk.generated.Classes.Instances` | structurile C++ compilate cer memoria procesului; Construct/CreateInstance/GetValue aruncă |
+| `sdk.rtti.CreateScripted` | crearea tipurilor la runtime nu este documentată de CyberMP; tipurile noi nu pot ajunge la clienți în mod documentat și redistribuibil; tools/gen-scripted-types.cjs este o unealtă de autor și nu se contează ca acoperire |
 | `sdk.rtti.StringTable` | tabela de constante șir din memoria motorului; fără API documentat |
-| `sdk.serialization.ISerializable` | baza obiectelor motorului; cere alocatorul și memoria procesului |
-| `sdk.scripting.Stack` | cadre ale mașinii virtuale; un înveliș pozițional ar fi paritate falsă |
+| `sdk.serialization.ISerializable.PostLoad` | cer memoria procesului; Clone apare doar în tipurile generate cu Codeware, nedocumentat |
+| `sdk.scripting.StackFrame` | cadrele mașinii virtuale de scripturi nu sunt accesibile pe CyberMP |
 | `sdk.scripting.OpcodeHandlers` | cere scriere în memoria procesului |
-| `sdk.scripting.ScriptReport` | structură internă a compilatorului; validarea la build este acoperită separat |
 | `sdk.scripting.Script` | structuri binare ale motorului |
-| `sdk.natives.ExecuteStaticFunction` | apelurile statice pe clasă nu sunt documentate de CyberMP |
-| `sdk.natives.GetClass` | obiecte-clasă sub mp.game nedocumentate |
-| `sdk.natives.New` | constructori JS nedocumentați |
-| `sdk.natives.IGameSystem.SaveHooks` | CyberMP nu documentează hook-uri de salvare sau pauză |
-| `sdk.tweakdb.Queries` | nedocumentate de CyberMP |
+| `sdk.natives.ExecuteStaticFunction.SystemEntries` | cele 495 de intrări MpClasses vanilla tipate ca instanță; un apel static pe ele ar fi o probă nedocumentată |
+| `sdk.natives.ExecuteStaticFunction.ModEntries` | clasele și staticele din Codeware/TweakXL/ArchiveXL (126 de intrări, 51 de statice pe clase vanilla) nu sunt documentate pe docs.cyber.mp; tipurile 2.7.1 nu înregistrează proveniența, deci clasele de mod fără punct se exclud doar prin lista fixată și citată din generator |
+| `sdk.natives.IGameSystem.SaveHooks.SaveRestore` | CyberMP nu documentează evenimente de salvare sau restaurare |
+| `sdk.natives.IGameSystem.SaveHooks.Stream` | stream-ul de salvare al motorului nu este accesibil |
+| `sdk.tweakdb.Queries` | CyberMP nu documentează setQuery sau echivalent; TweakXL refuză editarea query-urilor |
 | `sdk.tweakdb.Flats` | nedocumentate de CyberMP |
 | `sdk.tweakdb.RemoveRecord` | nedocumentat de CyberMP |
-| `sdk.tweakdb.FlatValues` | nedocumentate de CyberMP |
+| `sdk.tweakdb.FlatValues.Create` | cere bufferul viu de flat-uri TweakDB din memoria procesului |
 | `sdk.tweakdb.GroupTag` | nedocumentate de CyberMP |
 | `sdk.mem.Allocator` | alocatorul motorului cere memoria procesului |
 | `sdk.mem.Pools` | alocatorul motorului cere memoria procesului |
 | `sdk.mem.NewDelete` | alocatorul motorului cere memoria procesului |
 | `sdk.mem.Vault` | alocatorul motorului cere memoria procesului |
 | `sdk.tls.TLS` | bloc TLS al motorului; fără API și fără fire de execuție în JS |
-| `sdk.gameengine` | relocare de adresă; fără echivalent documentat |
-| `sdk.gameengine.Terminate` | relocare de adresă; fără echivalent documentat |
-| `sdk.gamesystem.Interfaces` | sistemele documentate sunt accesibile doar prin sdk.natives |
+| `sdk.gameengine.Internals` | fără API documentat |
+| `sdk.gameengine.Terminate.ExitStatus` | ExitGame nu primește cod de ieșire (orice exitStatus este refuzat), iar oprirea serverului dintr-o resursă nu are API documentat |
+| `sdk.gamesystem.Interfaces.PluginDefined` | partea 3: ar cere un stub .redscripts și un comportament nedocumentat al gazdei |
 | `sdk.resource.LoadAsync` | ResourceLoader nu este documentat |
 | `sdk.resource.Token` | ResourceLoader nu este documentat |
-| `sdk.resource.Depot` | depozitul de arhive nu este documentat |
+| `sdk.resource.Depot.Live` | depozitul viu al motorului nu este documentat de CyberMP |
 | `sdk.resource.Bank` | ResourceLoader nu este documentat |
 | `sdk.resource.CResource` | layout de resursă din memoria procesului |
 | `sdk.package.Package` | formatul pachetelor se citește din memoria motorului |
 | `sdk.reloc.Relocation` | relocarea de adrese este blocată prin proiect |
 | `sdk.reloc.UniversalRelocFunc` | relocarea de adrese este blocată prin proiect |
-| `sdk.entity.Entity` | layout de memorie al motorului |
-| `sdk.ink.Widgets` | layout de memorie al motorului |
+| `sdk.entity.Entity.Components` | API-urile Codeware nu sunt documentate pe docs.cyber.mp |
 | `sdk.world.Nodes` | layout de memorie al motorului |
 | `sdk.anim.Animation` | layout de memorie al motorului |
 | `sdk.natives.Misc` | layout de memorie al motorului |
