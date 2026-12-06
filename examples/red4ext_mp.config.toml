@@ -1,0 +1,29 @@
+# Configurația loaderului RED4ext-MP (port al config.ini din RED4ext).
+# Server: data/red4ext_mp/config.toml (creat automat cu aceste valori dacă lipsește).
+# Client: nu citește acest fișier în v0.2.0; folosește valorile implicite de mai jos.
+
+# Versiunea schemei. Singura versiune suportată este 0.
+version = 0
+
+[logging]
+# Nivelul minim scris în loguri: trace, debug, info, warn (warning), error (err), critical, off.
+level = "info"
+# Nivelul de la care fiecare mesaj golește imediat bufferul în fișier ("off" nu este permis).
+flush_on = "info"
+# Câte fișiere de log se păstrează pentru fiecare plugin (minimum 1, maximum 10000).
+max_files = 5
+# Dimensiunea maximă a unui fișier de log, în MB, înainte de rotire (minimum 1, maximum 4096).
+max_file_size = 10
+
+[plugins]
+# false dezactivează încărcarea tuturor pluginurilor.
+enabled = true
+# ID-uri de pluginuri care nu se încarcă, de exemplu ["exemplu_plugin"].
+ignored = []
+
+[dev]
+# Înregistrează comanda "red4ext" (consola respectă același nivel ca fișierele, ca în upstream).
+# Pe server comanda poate fi apelată de jucători, deci este doar pentru citire și fiecare apel este jurnalizat.
+console = false
+# Nu este suportat pe CyberMP (nu există API documentat pentru depanator); doar generează un avertisment.
+wait_for_debugger = false

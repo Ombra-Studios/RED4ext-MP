@@ -1,4 +1,4 @@
-# RED4ext-MP v0.1.10 — Ombra-Net
+# RED4ext-MP v0.2.0 — Ombra-Net
 Port la nivel de sursă/API, fără DLL-uri, pentru CyberMP (cyber.mp).
 Nu este compilarea RED4ext originală și nici un loader binar universal.
 API MP v1 rămâne la nivel de sursă; vechile pluginuri JS pot fi păstrate în array-urile src. Hookurile returnează token începând cu v0.1.1.
@@ -9,9 +9,28 @@ API MP v1 rămâne la nivel de sursă; vechile pluginuri JS pot fi păstrate în
 3. În `server.toml`, păstrează toate resursele existente și adaugă `"red4ext_mp"` dacă nu exista deja.
 4. Repornește serverul și clientul CyberMP. Nu modifica DLL-urile, launcherul sau anti-cheat-ul.
 5. Verifică logul din server și consola F8: "Loaded server compatibility core", "Game loaded" și "Server status".
-6. Pentru rollback, oprește serverul și reinstalează resursa din v0.1.9.
+6. Pentru rollback, oprește serverul și reinstalează resursa din v0.1.10.
+7. La prima pornire, serverul creează `data/red4ext_mp/config.toml` (valori implicite) și scrie logurile în `data/red4ext_mp/logs/`.
 
 Bundle-urile sunt generate în arhivă. Nu este necesar npm sau RED4ext original pe client.
+
+## Modificări v0.2.0
+
+API-ul de plugin v1 este acoperit integral (34 din 34), loaderul acoperă toate cele 12 funcții din lista L1–L12, iar RED4ext.SDK este acoperit în proporție de aproximativ 68% (94 din 138 de elemente inventariate; cele 44 blocate cer memoria procesului sau API-uri nedocumentate). Inventarul complet: [`docs/sdk-inventory.json`](docs/sdk-inventory.json). Detalii: [matricea de compatibilitate](docs/COMPATIBILITY.md).
+
+- **Loader nou** (`src/plugin-loader.js`): în resursa livrată, un plugin defect este omis sau descărcat singur, iar celelalte continuă. Pluginurile respinse apar în `getDiagnostics().incompatible` și `rejected`. `Supports` și `Main` sunt opționale, iar API 0 (`COMPAT_0`) este acceptat. Apelurile directe ale `createRuntime` păstrează comportamentul strict din v0.1 dacă nu treci `isolatePlugins: true`. [Detalii](docs/PLUGIN-LOADER.md).
+- **Descoperire la build**: pe lângă `plugins.json`, build-ul scanează `plugins/<id>/server.js`, `plugins/<id>/client.js` și `plugins/<id>.<parte>.js`. Intrările din `plugins.json` au prioritate, inclusiv `enabled: false`.
+- **Configurație și loguri pe server**: `data/red4ext_mp/config.toml` (`logging.*`, `plugins.enabled`, `plugins.ignored`, `dev.console`), loguri rotite per plugin și pentru loader, jurnal de defecte și raport `crash/` la oprire când au existat defecte. [Detalii](docs/LOADER-CONFIG-LOGGING.md).
+- **`PluginInfo`** acceptă `sdk` și `runtime` (`FileVer` sau `"independent"`). Pe client, un plugin cu runtime specific este verificat la `onGameLoaded` și descărcat dacă nu se potrivește cu jocul. Pe server este acceptat doar `"independent"`.
+- **`sdk.runtime`** rămâne `"CyberMP"`, ca în v0.1 (aceeași valoare este și în `sdk.host`). Echivalentul lui `Sdk::runtime` din upstream (`SemVer`) este noul membru **`sdk.runtimeVersion`**: versiunea de produs a jocului după `onGameLoaded` (de exemplu `{major:2, minor:5, patch:0}` pentru 2.50), altfel `null`. `FileVer`-ul jocului este în `sdk.runtimeFileVer`. Versiunea vine dintr-o sondă controlată de gazdă (metodă a jocului prin accesul generic la native), deci poate rămâne `null`.
+- **`sdk.rttiSystem`**: apelurile de înregistrare și post-înregistrare RTTI rulează după `Main(Load)` al tuturor pluginurilor.
+- **Module SDK noi**: `sdk.hashing` (FNV, CRC32, Murmur3, CName, TweakDBID, NodeRef, ResourcePath), `sdk.values` (constante, versiuni, tipuri valoare, matematică), `sdk.containers` și `sdk.jobs`, `sdk.rttiSystem` (RTTI local), `sdk.nativeEnums` (1098 de enumerări generate), `sdk.natives` (apeluri native, `GetSystem`, `Variant`, `SystemUpdate`, `IGameSystem`), `sdk.fileStreams` (doar server).
+- **Hooking**: `Attach` primește obiectul-suport `original` (doar `override`), iar `Detach` acceptă și ținta `{className, methodName, mode?}`.
+- **`GameStates.Add` pe server**: portul `StateSystem` cu tick-uri `setTimeout` (pe client rămâne adaptorul v0.1).
+- **Scripturi**: registru global (`ListScripts`, `GetGlobalRefType`) și raportul de build `npm run script-report`.
+- Tipurile din `sdk/red4ext-mp.d.ts` includ toate modulele noi (spații de nume `Hashing`, `Values`, `Containers`, `NativeEnums`, `Rtti`, `Natives`, `Loader`, `LoaderConfig`, `Lifecycle`).
+
+Pentru upgrade de la v0.1.10: verificările `sdk.runtime === "CyberMP"` continuă să funcționeze. Reconstruiește resursa și verifică `getDiagnostics().incompatible` după pornire. Singura schimbare incompatibilă rămâne pe server: un plugin cu `runtime` specific (diferit de `"independent"`) este respins.
 
 ## Modificări v0.1.10
 
@@ -110,9 +129,10 @@ npm run verify
 npm test
 npm run scan -- "C:/Mods/PluginSource"
 npm run migrate -- "C:/Mods/PluginSource" example "C:/Mods/example-port"
+npm run script-report
 ```
 Scannerul este euristic: nu execută fișierele, nu este compilator și nu demonstrează compatibilitatea.
-Pluginurile JS sunt cod de încredere, nu sunt izolate ca securitate. Adaugă-le în array-urile din src/server-plugins.js sau src/client-plugins.js, apoi rebuild.
+Pluginurile JS sunt cod de încredere, nu sunt izolate ca securitate. Adaugă-le în `plugins/<id>/server.js` / `plugins/<id>/client.js` (sau în `plugins.json`), apoi rebuild.
 
 ## Exemplu de hook
 ```js
@@ -146,7 +166,10 @@ Testele Node folosesc mock CyberMP; nu s-a executat într-un CyberMP real.
 - https://docs.cyber.mp/reference/server/api/entities/mpentities/
 - https://docs.cyber.mp/reference/client/working-with-game-natives/
 - https://github.com/WopsS/RED4ext
-- https://github.com/WopsS/RED4ext.SDK (PluginInfo, Logger, EMainReason, Sdk, GameState, GameStates, Hooking, Scripts)
+- https://github.com/WopsS/RED4ext.SDK (PluginInfo, Logger, EMainReason, Sdk, GameState, GameStates, Hooking, Scripts, hashing, containere, RTTI, enumerări generate)
+- https://docs.cyber.mp/reference/server/api/global/mpcommands/
+- https://docs.cyber.mp/reference/client/api/global/mpclient/#settick
+- https://docs.cyber.mp/guides/client/overrides/
 - https://github.com/Cyber-MP/CyberMP-Schemas/blob/main/resource/schema.json
 - https://docs.cyber.mp/reference/client/api/natives/tweakdb/
 - https://docs.cyber.mp/reference/client/api/global/mpgame/

@@ -8,7 +8,7 @@ const {execFileSync} = require('node:child_process');
 
 const project = path.resolve(__dirname, '..');
 const source = name => fs.readFileSync(path.join(project,'src',name),'utf8');
-const core = vm.runInNewContext(['named-hooks.js','log-format.js','core.js'].map(source).join('\n') + '\nRED4extMP', {console});
+const core = vm.runInNewContext(require('../tools/build.cjs').runtimeSources('client').map(source).join('\n') + '\nRED4extMP', {console});
 const quiet = {info(){}, debug(){}, warn(){}, error(){}, log(){}};
 const target = {className:'HudLabel', methodName:'Format;String', mode:'override'};
 

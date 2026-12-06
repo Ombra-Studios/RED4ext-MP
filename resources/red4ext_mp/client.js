@@ -257,11 +257,6740 @@ const formatLogMessage = (() => {
   };
 })();
 
+// Exact JS ports of RED4ext.SDK hashing and ID value types. Pure code: no host calls except the
+// optional reverse lookup in createNamePool and the opt-in VerifyHostParity helper.
+// Upstream hashes `const char*` bytes; JS strings are UTF-8 encoded first (see Utf8).
+const RED4extMPHashing = (() => {
+  const hasBigInt = typeof BigInt === "function";
+  const B = hasBigInt ? BigInt : null;
+  const need64 = () => { if (!hasBigInt) throw Error("BigInt unavailable: 64-bit hashing requires BigInt"); };
+  const MASK64 = hasBigInt ? (B(1) << B(64)) - B(1) : null;
+  const SH32 = hasBigInt ? B(32) : null, MASK32 = hasBigInt ? B(0xFFFFFFFF) : null;
+  const FNV64_SEED = hasBigInt ? B("14695981039346656037") : null; // 0xCBF29CE484222325
+  const FNV64_PRIME = hasBigInt ? B("1099511628211") : null;      // 0x100000001b3
+  const SIGN_EXT64 = hasBigInt ? B("18446744073709551360") : null; // 0xFFFFFFFFFFFFFF00
+  const DEC = /^(?:0|[1-9][0-9]{0,19})$/;
+  const CNAME_MAX_BYTES = 512, RES_MAX_PATH = 216;
+
+  // CRC-32 (reflected, poly 0xEDB88320) table generated at init, checked against RED4ext/Hashing/CRC.hpp.
+  const CRC_TABLE = (() => {
+    const t = new Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? (0xEDB88320 ^ (c >>> 1)) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    if (t[1] !== 0x77073096 || t[128] !== 0xEDB88320 || t[255] !== 0x2D02EF8D) throw Error("CRC32 table self-check failed");
+    return Object.freeze(t);
+  })();
+
+  function utf8(str) {
+    if (typeof str !== "string") throw TypeError("Expected string");
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        const d = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (d >= 0xDC00 && d <= 0xDFFF) { c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i++; } else c = 0xFFFD;
+      } else if (c >= 0xDC00 && c <= 0xDFFF) c = 0xFFFD;
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return out;
+  }
+
+  // Lenient decoder (invalid sequences -> U+FFFD), used only to display sanitized paths.
+  function utf8Decode(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length;) {
+      const b = bytes[i];
+      let n = b < 0x80 ? 0 : b >= 0xC2 && b < 0xE0 ? 1 : b >= 0xE0 && b < 0xF0 ? 2 : b >= 0xF0 && b < 0xF5 ? 3 : -1;
+      let c = n === 0 ? b : n === 1 ? b & 31 : n === 2 ? b & 15 : b & 7;
+      let ok = n >= 0;
+      for (let k = 1; ok && k <= n; k++) {
+        const x = bytes[i + k];
+        if (x === undefined || (x & 0xC0) !== 0x80) ok = false; else c = (c << 6) | (x & 63);
+      }
+      if (ok && ((n === 2 && (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF))) || (n === 3 && (c < 0x10000 || c > 0x10FFFF)))) ok = false;
+      if (!ok) { s += "�"; i++; continue; }
+      s += String.fromCodePoint(c);
+      i += n + 1;
+    }
+    return s;
+  }
+
+  const isU8 = x => x !== null && typeof x === "object" && Object.prototype.toString.call(x) === "[object Uint8Array]";
+  function bytesOf(input, what) {
+    if (typeof input === "string") return utf8(input);
+    if (Array.isArray(input) || isU8(input)) {
+      for (let i = 0; i < input.length; i++) {
+        const b = input[i];
+        if (!Number.isInteger(b) || b < 0 || b > 255) throw TypeError(what + ": byte " + i + " is not an integer 0..255");
+      }
+      return input;
+    }
+    throw TypeError(what + ": expected string or byte array");
+  }
+  function noNul(bytes, what) {
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] === 0) throw TypeError(what + ": NUL byte not allowed (upstream takes a C string)");
+    return bytes;
+  }
+  function u32(v, what, def) {
+    if (v === undefined) return def;
+    if (!Number.isInteger(v) || v < 0 || v > 0xFFFFFFFF) throw RangeError(what + ": expected uint32");
+    return v >>> 0;
+  }
+  function opts(o) {
+    if (o === undefined) return {};
+    if (o === null || typeof o !== "object") throw TypeError("Expected options object");
+    return o;
+  }
+
+  // ---- uint64 values without BigInt: {hi, lo} uint32 halves ----
+  function parseDecimal(str) {
+    const l = [0, 0, 0, 0];
+    for (let j = 0; j < str.length; j++) {
+      let c = str.charCodeAt(j) - 48;
+      for (let i = 3; i >= 0; i--) { const cur = l[i] * 10 + c; l[i] = cur & 0xFFFF; c = cur >>> 16; }
+      if (c) throw RangeError("uint64 out of range: " + str);
+    }
+    return { hi: ((l[0] << 16) | l[1]) >>> 0, lo: ((l[2] << 16) | l[3]) >>> 0 };
+  }
+  function formatU64(hi, lo) {
+    const l = [hi >>> 16, hi & 0xFFFF, lo >>> 16, lo & 0xFFFF];
+    let s = "";
+    while (l[0] || l[1] || l[2] || l[3]) {
+      let r = 0;
+      for (let i = 0; i < 4; i++) { const cur = r * 65536 + l[i]; l[i] = Math.floor(cur / 10); r = cur % 10; }
+      s = r + s;
+    }
+    return s || "0";
+  }
+  function parseU64(v, what) {
+    if (typeof v === "bigint") {
+      need64();
+      if (v < B(0) || v > MASK64) throw RangeError(what + ": uint64 out of range");
+      return { hi: Number((v >> SH32) & MASK32), lo: Number(v & MASK32) };
+    }
+    if (typeof v === "string") {
+      if (!DEC.test(v)) throw TypeError(what + ": expected canonical unsigned decimal string");
+      return parseDecimal(v);
+    }
+    if (typeof v === "number") {
+      if (!Number.isSafeInteger(v) || v < 0) throw RangeError(what + ": expected non-negative safe integer");
+      return { hi: Math.floor(v / 4294967296) >>> 0, lo: v >>> 0 };
+    }
+    throw TypeError(what + ": expected BigInt or decimal string");
+  }
+  const big = p => (need64(), (B(p.hi) << SH32) | B(p.lo));
+  const fromBig = b => ({ hi: Number((b >> SH32) & MASK32), lo: Number(b & MASK32) });
+  const dec = p => formatU64(p.hi, p.lo);
+  const normU64 = (v, what) => dec(parseU64(v, what));
+  const hex8 = n => ("0000000" + (n >>> 0).toString(16)).slice(-8);
+  function ToHex(v) { const p = parseU64(v, "ToHex"); return hex8(p.hi) + hex8(p.lo); }
+  const isHashLike = v => typeof v === "bigint" || typeof v === "number" || (typeof v === "string" && DEC.test(v));
+
+  // ---- 32-bit hashes ----
+  function FNV1a32(input, seed, options) {
+    const bytes = bytesOf(input, "FNV1a32"), signedChar = !!opts(options).signedChar;
+    let h = u32(seed, "FNV1a32 seed", 0x811C9DC5);
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      h = Math.imul(h ^ (signedChar && b >= 0x80 ? (0xFFFFFF00 | b) : b), 0x01000193) >>> 0;
+    }
+    return h;
+  }
+  function CRC32(input, seed) {
+    const bytes = bytesOf(input, "CRC32");
+    let crc = ~u32(seed, "CRC32 seed", 0) >>> 0;
+    for (let i = 0; i < bytes.length; i++) crc = ((crc >>> 8) ^ CRC_TABLE[(crc & 0xFF) ^ bytes[i]]) >>> 0;
+    return ~crc >>> 0;
+  }
+  const rotl = (x, r) => ((x << r) | (x >>> (32 - r))) >>> 0;
+  function Murmur3_32(input, seed) {
+    const key = bytesOf(input, "Murmur3_32"), len = key.length;
+    const c1 = 0xCC9E2D51, c2 = 0x1B873593;
+    let hash = u32(seed, "Murmur3_32 seed", 0x5EEDBA5E), p = 0, k;
+    for (let i = len >>> 2; i; i--) {
+      k = (key[p] | (key[p + 1] << 8) | (key[p + 2] << 16) | (key[p + 3] << 24)) >>> 0; // memcpy on little-endian x86
+      p += 4;
+      k = Math.imul(k, c1); k = rotl(k, 15); k = Math.imul(k, c2) >>> 0;
+      hash = (hash ^ k) >>> 0;
+      hash = rotl(hash, 13);
+      hash = (Math.imul(hash, 5) + 0xE6546B64) >>> 0;
+    }
+    k = 0;
+    for (let i = len & 3; i; i--) { k = (k << 8) >>> 0; k = (k | key[p + i - 1]) >>> 0; }
+    k = Math.imul(k, c1); k = rotl(k, 15); k = Math.imul(k, c2) >>> 0;
+    hash = (hash ^ k) >>> 0;
+    hash = (hash ^ len) >>> 0;
+    hash ^= hash >>> 16; hash = Math.imul(hash, 0x85EBCA6B) >>> 0;
+    hash ^= hash >>> 13; hash = Math.imul(hash, 0xC2B2AE35) >>> 0;
+    hash ^= hash >>> 16;
+    return hash >>> 0;
+  }
+  // HashMapHash<CString>: hash = static_cast<uint32_t>(char) + 31u * hash. `char` is signed on MSVC,
+  // so bytes >= 0x80 are sign-extended by default; pass {signedChar:false} for unsigned bytes.
+  function CStringHash(input, options) {
+    const bytes = bytesOf(input, "CStringHash"), o = opts(options), signedChar = o.signedChar !== false;
+    let h = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      h = ((signedChar && b >= 0x80 ? (0xFFFFFF00 | b) >>> 0 : b) + Math.imul(31, h)) >>> 0;
+    }
+    return h;
+  }
+
+  // ---- 64-bit FNV-1a ----
+  function fnv64(bytes, seed, signedChar) {
+    let h = seed;
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      h = ((h ^ (signedChar && b >= 0x80 ? SIGN_EXT64 | B(b) : B(b))) * FNV64_PRIME) & MASK64;
+    }
+    return h;
+  }
+  function FNV1a64Big(input, seed, options) {
+    need64();
+    const bytes = bytesOf(input, "FNV1a64");
+    return fnv64(bytes, seed === undefined ? FNV64_SEED : big(parseU64(seed, "FNV1a64 seed")), !!opts(options).signedChar);
+  }
+  const FNV1a64 = (input, seed, options) => FNV1a64Big(input, seed, options).toString();
+
+  // ---- CName (CName.hpp) ----
+  function cnameBig(input) {
+    need64();
+    const bytes = bytesOf(input, "CName");
+    if (bytes.length > CNAME_MAX_BYTES) throw RangeError("CName longer than " + CNAME_MAX_BYTES + " UTF-8 bytes");
+    const h = fnv64(bytes, FNV64_SEED, false);
+    return h === EMPTY_HASH || h === NONE_HASH ? B(0) : h;
+  }
+  const EMPTY_HASH = hasBigInt ? FNV64_SEED : null;
+  const NONE_HASH = hasBigInt ? fnv64([0x4E, 0x6F, 0x6E, 0x65], FNV64_SEED, false) : null;
+  function cnameValue(v, what) {
+    if (v !== null && typeof v === "object" && "hash" in v) v = v.hash;
+    return normU64(v, what);
+  }
+  const CName = Object.freeze({
+    Hash: input => cnameBig(input).toString(),
+    HashBig: cnameBig,
+    IsNone: v => cnameValue(v, "CName.IsNone") === "0",
+    Equals: (a, b) => cnameValue(a, "CName.Equals") === cnameValue(b, "CName.Equals"),
+    ToU64: v => cnameValue(v, "CName.ToU64"),
+    // HashMapHash<CName>: low32 ^ high32.
+    MapHash: v => { const p = parseU64(cnameValue(v, "CName.MapHash"), "CName.MapHash"); return (p.lo ^ p.hi) >>> 0; }
+  });
+
+  // ---- CNamePool: per-runtime local pool (the engine pool is unreachable on CyberMP) ----
+  function createNamePool(options) {
+    const o = opts(options);
+    const hostHashes = o.hostHashes === undefined ? null : o.hostHashes;
+    const limit = o.limit === undefined ? 4096 : o.limit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000000) throw RangeError("NamePool limit must be 1..1000000");
+    if (hostHashes !== null && typeof hostHashes !== "object" && typeof hostHashes !== "function") throw TypeError("hostHashes must be an object or null");
+    const hostReverseLookup = !!hostHashes && typeof hostHashes.fromCname === "function";
+    const names = new Map();
+    function store(hash, name) {
+      const prev = names.get(hash);
+      if (prev !== undefined) { if (prev !== name) throw Error("CName collision: '" + name + "' and '" + prev + "' -> " + hash); return; }
+      if (names.size >= limit) throw Error("NamePool full (" + limit + " names)");
+      names.set(hash, name);
+    }
+    return Object.freeze({
+      capabilities: Object.freeze({ hostReverseLookup }),
+      Add(name) {
+        if (typeof name !== "string") throw TypeError("NamePool.Add expects a string");
+        const hash = CName.Hash(name);
+        if (hash !== "0") store(hash, name);
+        return hash;
+      },
+      Get(v) {
+        const hash = cnameValue(v, "NamePool.Get");
+        if (hash === "0") return "None"; // 'None' is always 0 in CNamePool (CName.hpp remark)
+        const local = names.get(hash);
+        if (local !== undefined) return local;
+        if (!hostReverseLookup) return null;
+        let name;
+        try {
+          // https://docs.cyber.mp/reference/client/api/natives/mpgamehashes/
+          name = hostHashes.fromCname(hash);
+        } catch (error) {
+          return null;
+        }
+        if (typeof name !== "string" || !name.length || utf8(name).length > CNAME_MAX_BYTES) return null;
+        if (CName.Hash(name) !== hash) return null; // never trust an unverified host name
+        if (names.size < limit) names.set(hash, name);
+        return name;
+      },
+      Has: v => names.has(cnameValue(v, "NamePool.Has")),
+      Size: () => names.size,
+      Clear() { names.clear(); }
+    });
+  }
+
+  // ---- TweakDBID (NativeTypes.hpp): u64 = hash | length<<32 | tdbOffsetBE[0..2] in bytes 5..7 ----
+  function makeTdb(hash, length, offset) {
+    const hi = ((length & 0xFF) | (((offset >>> 16) & 0xFF) << 8) | (((offset >>> 8) & 0xFF) << 16) | ((offset & 0xFF) << 24)) >>> 0;
+    return Object.freeze({ hash: hash >>> 0, length: length & 0xFF, tdbOffset: offset, value: formatU64(hi, hash >>> 0) });
+  }
+  function tdbOf(v, what) {
+    if (v !== null && typeof v === "object") {
+      const offset = v.tdbOffset === undefined ? 0 : v.tdbOffset;
+      if (!Number.isInteger(v.hash) || v.hash < 0 || v.hash > 0xFFFFFFFF) throw TypeError(what + ": hash must be uint32");
+      if (!Number.isInteger(v.length) || v.length < 0 || v.length > 0xFF) throw TypeError(what + ": length must be uint8");
+      if (!Number.isInteger(offset) || offset < 0 || offset > 0xFFFFFF) throw TypeError(what + ": tdbOffset must be 0..0xFFFFFF");
+      return makeTdb(v.hash, v.length, offset);
+    }
+    const p = parseU64(v, what);
+    return makeTdb(p.lo, p.hi & 0xFF, (((p.hi >>> 8) & 0xFF) << 16) | (((p.hi >>> 16) & 0xFF) << 8) | (p.hi >>> 24));
+  }
+  function tdbCompare(a, b) {
+    a = tdbOf(a, "TweakDBID.Compare"); b = tdbOf(b, "TweakDBID.Compare");
+    if (a.hash !== b.hash) return a.hash < b.hash ? -1 : 1;
+    return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+  }
+  const TweakDBID = Object.freeze({
+    // TweakDBID(std::string_view): CRC32(bytes, 0), length = (uint8_t)len; names > 255 bytes wrap.
+    FromName(name) {
+      const bytes = bytesOf(name, "TweakDBID.FromName");
+      return makeTdb(CRC32(bytes, 0), bytes.length & 0xFF, 0);
+    },
+    // operator+: CRC32(suffix, seed = base.hash), length = base.length + (uint8_t)len; offset cleared.
+    Append(base, suffix) {
+      const b = tdbOf(base, "TweakDBID.Append"), bytes = bytesOf(suffix, "TweakDBID.Append");
+      return makeTdb(CRC32(bytes, b.hash), (b.length + (bytes.length & 0xFF)) & 0xFF, 0);
+    },
+    FromU64: v => tdbOf(v, "TweakDBID.FromU64"),
+    ToU64: id => tdbOf(id, "TweakDBID.ToU64").value,
+    ToU64Big: id => big(parseDecimal(tdbOf(id, "TweakDBID.ToU64Big").value)),
+    HasTDBOffset: id => tdbOf(id, "TweakDBID.HasTDBOffset").tdbOffset !== 0,
+    ToTDBOffset: id => tdbOf(id, "TweakDBID.ToTDBOffset").tdbOffset,
+    SetTDBOffset(id, offset) {
+      const t = tdbOf(id, "TweakDBID.SetTDBOffset");
+      if (!Number.isInteger(offset) || offset < 0 || offset > 0xFFFFFF) throw RangeError("TweakDBID.SetTDBOffset: offset must be 0..0xFFFFFF");
+      return makeTdb(t.hash, t.length, offset);
+    },
+    IsValid(id) { const t = tdbOf(id, "TweakDBID.IsValid"); return t.hash !== 0 && t.length !== 0; },
+    Compare: tdbCompare,
+    Equals: (a, b) => tdbCompare(a, b) === 0 // upstream operator== ignores tdbOffset
+  });
+
+  // ---- NodeRef (NodeRef.hpp) ----
+  function nodeRefBig(path, options) {
+    need64();
+    const bytes = noNul(bytesOf(path, "NodeRef.Hash"), "NodeRef.Hash"), signedChar = !!opts(options).signedChar;
+    let h = FNV64_SEED;
+    for (let i = 0; i < bytes.length;) {
+      if (bytes[i] === 0x23) { ++i; continue; } // '#'
+      if (bytes[i] === 0x3B) {                  // ';' alias: skip until '/'
+        ++i;
+        while (i < bytes.length && bytes[i] !== 0x2F) ++i;
+        if (i >= bytes.length) break;
+      }
+      const b = bytes[i];
+      h = ((h ^ (signedChar && b >= 0x80 ? SIGN_EXT64 | B(b) : B(b))) * FNV64_PRIME) & MASK64;
+      ++i;
+    }
+    return h === FNV64_SEED ? B(0) : h;
+  }
+  function nodeRefValue(v, what) {
+    if (v !== null && typeof v === "object" && "hash" in v) v = v.hash;
+    return isHashLike(v) ? normU64(v, what) : nodeRefBig(v).toString();
+  }
+  function GlobalNodeRef(pathOrHash) {
+    const hash = nodeRefValue(pathOrHash, "GlobalNodeRef");
+    return Object.freeze({ hash, IsValid: () => hash !== "0", IsEmpty: () => hash === "0", Equals: o => nodeRefValue(o, "GlobalNodeRef.Equals") === hash });
+  }
+  const NodeRef = Object.freeze({
+    Hash: (path, options) => nodeRefBig(path, options).toString(),
+    HashBig: nodeRefBig,
+    get GlobalRoot() { return FNV1a64("$"); },
+    get RelativeRoot() { return FNV1a64("~"); },
+    GlobalNodeRef,
+    GlobalNodeID: GlobalNodeRef,
+    Equals: (a, b) => nodeRefValue(a, "NodeRef.Equals") === nodeRefValue(b, "NodeRef.Equals")
+  });
+
+  // ---- ResourcePath (ResourcePath.hpp HashSanitized) ----
+  function sanitizeBytes(path, length) {
+    const bytes = noNul(bytesOf(path, "ResourcePath"), "ResourcePath");
+    if (length !== undefined && (!Number.isInteger(length) || length < 0)) throw RangeError("ResourcePath length must be a non-negative integer");
+    const max = !length || length > RES_MAX_PATH ? RES_MAX_PATH : length;
+    const out = [], n = bytes.length;
+    let i = 0;
+    const slash = b => b === 0x2F || b === 0x5C, quote = b => b === 0x22 || b === 0x27;
+    if (i < n && quote(bytes[i])) ++i;
+    while (i < n && slash(bytes[i])) ++i;
+    while (i < n && !quote(bytes[i])) {
+      if (slash(bytes[i])) {
+        out.push(0x5C); ++i;
+        while (i < n && slash(bytes[i])) ++i;
+      } else {
+        const b = bytes[i++];
+        out.push(b >= 0x41 && b <= 0x5A ? b + 0x20 : b);
+      }
+      if (out.length === max) break;
+    }
+    return out;
+  }
+  function resBig(path, length, options) {
+    need64();
+    const bytes = sanitizeBytes(path, length);
+    if (!bytes.length) return B(0);
+    return fnv64(bytes, FNV64_SEED, !!opts(options).signedChar);
+  }
+  function resValue(v, what) {
+    if (v !== null && typeof v === "object" && "path" in v) v = v.path;
+    return isHashLike(v) ? normU64(v, what) : resBig(v).toString();
+  }
+  const ResourcePath = Object.freeze({
+    Sanitize: (path, length) => utf8Decode(sanitizeBytes(path, length)),
+    SanitizeBytes: (path, length) => sanitizeBytes(path, length),
+    HashSanitized: (path, length, options) => resBig(path, length, options).toString(),
+    HashSanitizedBig: resBig,
+    // ResourcePath(const char*) constructor calls HashSanitized.
+    Hash: (path, length, options) => resBig(path, length, options).toString(),
+    Equals: (a, b) => resValue(a, "ResourcePath.Equals") === resValue(b, "ResourcePath.Equals")
+  });
+
+  // ---- ResourceReference / ResourceAsyncReference: path only, loading unavailable ----
+  const noLoader = () => { throw Error("ResourceLoader unavailable on CyberMP: no documented archive resource API"); };
+  function makeRef(path, async) {
+    return Object.freeze({
+      path, async,
+      IsEmpty: () => path === "0",
+      IsLoaded: () => false,
+      IsFailed: () => false,
+      Load: noLoader, LoadAsync: noLoader, Fetch: noLoader, Get: noLoader, Resolve: noLoader,
+      Reset: () => makeRef("0", async),
+      Equals: o => resValue(o, "ResourceReference.Equals") === path
+    });
+  }
+  function ResourceReference(path, options) {
+    const o = opts(options);
+    if (o.async !== undefined && typeof o.async !== "boolean") throw TypeError("ResourceReference async must be boolean");
+    return makeRef(path === undefined || path === null ? "0" : resValue(path, "ResourceReference"), !!o.async);
+  }
+
+  // ---- red::TagList (redTagList-inl.hpp): DynArray<CName> used as an ordered set ----
+  const tagLists = new WeakMap();
+  function tagHash(v) {
+    if (typeof v === "string" && !DEC.test(v)) return CName.Hash(v);
+    return cnameValue(v, "TagList");
+  }
+  function tagItems(v, what) {
+    if (v !== null && typeof v === "object" && tagLists.has(v)) return tagLists.get(v).slice();
+    if (Array.isArray(v)) return v.map(tagHash);
+    if (v === undefined) throw TypeError(what + ": expected tag");
+    return null;
+  }
+  function TagList(initial) {
+    const tags = [];
+    const add = h => { if (!tags.includes(h)) tags.push(h); };
+    const list = Object.freeze({
+      Add(v) { const many = tagItems(v, "TagList.Add"); if (many) many.forEach(add); else add(tagHash(v)); },
+      Contains(v) { const many = tagItems(v, "TagList.Contains"); return many ? many.every(h => tags.includes(h)) : tags.includes(tagHash(v)); },
+      Remove(v) {
+        const many = tagItems(v, "TagList.Remove") || [tagHash(v)];
+        for (const h of many) { const i = tags.indexOf(h); if (i >= 0) tags.splice(i, 1); }
+      },
+      Clear() { tags.length = 0; },
+      IsEmpty: () => tags.length === 0,
+      Size: () => tags.length,
+      ToArray: () => tags.slice()
+    });
+    tagLists.set(list, tags);
+    if (initial !== undefined) list.Add(initial);
+    return list;
+  }
+
+  // ---- Optional parity check against the host's own hashers ----
+  const PARITY_KINDS = ["cname", "tweakdbid", "resref"];
+  function VerifyHostParity(host, samples) {
+    let list = [];
+    if (Array.isArray(samples)) list = samples.map(s => ({ kind: s && s.kind, input: s && s.input }));
+    else if (samples !== null && typeof samples === "object") {
+      for (const kind of Object.keys(samples)) {
+        if (!Array.isArray(samples[kind])) throw TypeError("VerifyHostParity: samples." + kind + " must be an array");
+        for (const input of samples[kind]) list.push({ kind, input });
+      }
+    } else throw TypeError("VerifyHostParity: samples must be an array or object");
+    for (const s of list) {
+      if (!PARITY_KINDS.includes(s.kind)) throw TypeError("VerifyHostParity: unknown kind " + s.kind);
+      if (typeof s.input !== "string") throw TypeError("VerifyHostParity: input must be a string");
+    }
+    if (host === null || (typeof host !== "object" && typeof host !== "function")) return { available: false, missing: PARITY_KINDS.slice() };
+    // Server: https://docs.cyber.mp/reference/server/api/global/mphashes/ (mp.hashes.cname/tweakdbid/resref)
+    // Client: https://docs.cyber.mp/reference/client/api/natives/mpgamehashes/ (mp.game.hashes.toCname/toTweakdbid/toResref)
+    const serverForm = PARITY_KINDS.some(k => typeof host[k] === "function");
+    const names = serverForm ? { cname: "cname", tweakdbid: "tweakdbid", resref: "resref" } : { cname: "toCname", tweakdbid: "toTweakdbid", resref: "toResref" };
+    const used = PARITY_KINDS.filter(k => list.some(s => s.kind === k));
+    const missing = (used.length ? used : PARITY_KINDS).filter(k => typeof host[names[k]] !== "function");
+    if (missing.length) return { available: false, missing: missing.map(k => names[k]) };
+    const mismatches = [];
+    for (const { kind, input } of list) {
+      const local = kind === "cname" ? CName.Hash(input) : kind === "tweakdbid" ? TweakDBID.FromName(input).value : ResourcePath.Hash(input);
+      let remote;
+      try {
+        remote = String(host[names[kind]](input));
+      } catch (error) {
+        mismatches.push({ kind, input, local, host: null, error: String(error && error.message || error) });
+        continue;
+      }
+      if (remote !== local) mismatches.push({ kind, input, local, host: remote });
+    }
+    return { available: true, checked: list.length, mismatches };
+  }
+
+  return Object.freeze({
+    capabilities: Object.freeze({ bigint: hasBigInt }),
+    Utf8: str => utf8(str),
+    ToHex,
+    FNV1a32, FNV1a64, FNV1a64Big, CRC32, Murmur3_32, CStringHash,
+    CName, createNamePool, TweakDBID, NodeRef, ResourcePath, ResourceReference, TagList,
+    VerifyHostParity
+  });
+})();
+
+// Pure RED4ext.SDK value types, constants and formatters. No host calls, no process memory.
+// Built on the existing RED4extMP.versions helpers from core.js; nothing there is reimplemented.
+function createSdkValues(versions) {
+  const need=["CreateSemVer","ParseSemVer","CompareSemVer","CompareSemVerPrerelease","CompareRelease","CreateFileVer","CompareFileVer"];
+  if(!versions||typeof versions!=="object"||need.some(k=>typeof versions[k]!=="function"))throw Error("versions helpers missing");
+  const freeze=Object.freeze,own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+  const isObj=v=>!!v&&typeof v==="object"&&!Array.isArray(v);
+  const uint=(v,max,name)=>{if(!Number.isInteger(v)||v<0||v>max)throw Error("Invalid "+name);return v;};
+  const int=(v,lo,hi,name)=>{if(!Number.isInteger(v)||v<lo||v>hi)throw Error("Invalid "+name);return v;};
+  const U8=255,U16=65535,U32=4294967295;
+  // ---- 64-bit decimal values (no BigInt dependency: 4 x 16-bit little-endian limbs) ----
+  // Internal only: callers pass canonical unsigned decimals already validated by u64/i64.
+  const cmpDecimal=(a,b)=>a.length!==b.length?Math.sign(a.length-b.length):a===b?0:a<b?-1:1;
+  const U64_MAX="18446744073709551615",I64_MAX="9223372036854775807",I64_MIN_ABS="9223372036854775808";
+  function u64(v,name){
+    if(typeof v==="number"){if(!Number.isSafeInteger(v)||v<0)throw Error("Invalid "+name);return String(v);}
+    if(typeof v!=="string"||!/^(0|[1-9][0-9]*)$/.test(v)||cmpDecimal(v,U64_MAX)>0)throw Error("Invalid "+name);
+    return v;
+  }
+  function i64(v,name){
+    if(typeof v==="number"){if(!Number.isSafeInteger(v))throw Error("Invalid "+name);return String(v);}
+    if(typeof v!=="string"||!/^(0|-?[1-9][0-9]*)$/.test(v))throw Error("Invalid "+name);
+    const neg=v[0]==="-";if(cmpDecimal(neg?v.slice(1):v,neg?I64_MIN_ABS:I64_MAX)>0)throw Error("Invalid "+name);
+    return v;
+  }
+  const limbs=s=>{const r=[0,0,0,0];for(const ch of s){let c=+ch;for(let i=0;i<4;i++){const x=r[i]*10+c;r[i]=x&0xFFFF;c=Math.floor(x/65536);}}return r;};
+  const decimal=l=>{const r=l.slice();let out="";do{let rem=0;for(let i=3;i>=0;i--){const x=rem*65536+r[i];r[i]=Math.floor(x/10);rem=x%10;}out=rem+out;}while(r.some(x=>x));return out;};
+  const mul64=(a,b)=>{const r=[0,0,0,0];for(let i=0;i<4;i++)for(let j=0;i+j<4;j++)r[i+j]+=a[i]*b[j];let c=0;for(let i=0;i<4;i++){const x=r[i]+c;r[i]=x%65536;c=Math.floor(x/65536);}return r;};
+  const add64=(a,b)=>{const r=[0,0,0,0];let c=0;for(let i=0;i<4;i++){const x=a[i]+b[i]+c;r[i]=x&0xFFFF;c=x>>>16;}return r;};
+  const xor64=(a,b)=>a.map((x,i)=>x^b[i]);
+  const shr64=(a,n)=>{const q=Math.floor(n/16),s=n%16,r=[0,0,0,0];for(let i=0;i<4;i++){const lo=a[i+q]||0,hi=a[i+q+1]||0;r[i]=((lo>>>s)|(hi<<(16-s)))&0xFFFF;}return r;};
+  const toNumber=l=>((l[3]*65536+l[2])*65536+l[1])*65536+l[0];
+  // ---- SemVer / FileVer (RED4ext.SDK Api/v1/SemVer.hpp, FileVer.hpp) ----
+  const SemVerPrerelease=freeze({NONE:0,ALPHA:1,BETA:2,RC:3});
+  const SEMVER_EX=(major,minor,patch,type,number)=>versions.CreateSemVer(major,minor,patch,type,number);
+  const SEMVER=(major,minor,patch)=>versions.CreateSemVer(major,minor,patch,SemVerPrerelease.NONE,0);
+  const FILEVER=(major,minor,build,revision)=>versions.CreateFileVer(major,minor,build,revision);
+  // Raw field read with upstream widths; accepts any uint32 prerelease type (to_wstring prints "unknown").
+  function rawSem(v){
+    if(typeof v==="string")v=versions.ParseSemVer(v);
+    if(!isObj(v)||!isObj(v.prerelease))throw Error("Expected SemVer");
+    return {major:uint(v.major,U8,"SemVer.major"),minor:uint(v.minor,U16,"SemVer.minor"),patch:uint(v.patch,U32,"SemVer.patch"),
+      type:uint(v.prerelease.type,U32,"SemVer.prerelease.type"),number:uint(v.prerelease.number,U32,"SemVer.prerelease.number")};
+  }
+  const rawPre=p=>{if(!isObj(p))throw Error("Expected PrereleaseInfo");return {type:uint(p.type,U32,"prerelease.type"),number:uint(p.number,U32,"prerelease.number")};};
+  const rawFile=v=>{if(!isObj(v))throw Error("Expected FileVer");return [uint(v.major,U16,"FileVer.major"),uint(v.minor,U16,"FileVer.minor"),uint(v.build,U16,"FileVer.build"),uint(v.revision,U16,"FileVer.revision")];};
+  // std::to_wstring(SemVer) from SemVer-inl.hpp: "M.m.p" plus "-alpha|beta|rc|unknown.N" when type != NONE.
+  function FormatSemVer(v){
+    const s=rawSem(v);let out=s.major+"."+s.minor+"."+s.patch;
+    if(s.type!==SemVerPrerelease.NONE)out+="-"+(["","alpha","beta","rc"][s.type]||"unknown")+"."+s.number;
+    return out;
+  }
+  const FormatFileVer=v=>rawFile(v).join(".");
+  // Exact upstream int32 results: uint8/uint16 differences promote to int; uint32 differences wrap to int32.
+  const wrap32=(a,b)=>((a-b)>>>0)|0;
+  function CompareSemVerPrereleaseRaw(a,b){a=rawPre(a);b=rawPre(b);if(a.type!==b.type)return wrap32(a.type,b.type);if(a.number!==b.number)return wrap32(a.number,b.number);return 0;}
+  function CompareSemVerRaw(a,b){
+    a=rawSem(a);b=rawSem(b);
+    if(a.major!==b.major)return a.major-b.major;
+    if(a.minor!==b.minor)return a.minor-b.minor;
+    if(a.patch!==b.patch)return wrap32(a.patch,b.patch);
+    return CompareSemVerPrereleaseRaw(a,b);
+  }
+  function CompareFileVerRaw(a,b){a=rawFile(a);b=rawFile(b);for(let i=0;i<4;i++)if(a[i]!==b[i])return a[i]-b[i];return 0;}
+  // Operators in SemVer.hpp/FileVer.hpp are all defined on CompareSemVer/CompareSemVerPrerelease/CompareFileVer (not a "standard" release compare).
+  // SemVerOps/PrereleaseOps use core.js (mathematical order; prerelease type limited to 0..3, SemVer NONE requires number 0).
+  // SemVerOpsRaw/PrereleaseOpsRaw are the upstream-exact operators: sign of the int32 Compare*Raw result, any uint32 type.
+  const ops=cmp=>freeze({Lt:(a,b)=>cmp(a,b)<0,Le:(a,b)=>cmp(a,b)<=0,Gt:(a,b)=>cmp(a,b)>0,Ge:(a,b)=>cmp(a,b)>=0,Eq:(a,b)=>cmp(a,b)===0,Ne:(a,b)=>cmp(a,b)!==0});
+  const SemVerOps=ops(versions.CompareSemVer),PrereleaseOps=ops(versions.CompareSemVerPrerelease),FileVerOps=ops(versions.CompareFileVer);
+  const SemVerOpsRaw=ops(CompareSemVerRaw),PrereleaseOpsRaw=ops(CompareSemVerPrereleaseRaw);
+  // ---- API / SDK versions (Api/ApiVersion.hpp, Version.hpp, Api/v1/Version.hpp) ----
+  // Upstream defines no RED4EXT_API_VERSION_LATEST macro; LATEST is a port convenience equal to the newest macro.
+  const ApiVersion=freeze({RED4EXT_API_VERSION_1:1,RED4EXT_API_VERSION_1_COMPAT_0:0,LATEST:1,MIN:0,MAX:1});
+  const VER={major:1,minor:0,patch:0};
+  const SdkVersion=freeze({RED4EXT_VER_MAJOR:VER.major,RED4EXT_VER_MINOR:VER.minor,RED4EXT_VER_PATCH:VER.patch,
+    RED4EXT_VERSION:VER.major*10000+VER.minor*100+VER.patch,CURRENT:SEMVER(VER.major,VER.minor,VER.patch),
+    V1_0_0_COMPAT_0_5_0:SEMVER(0,5,0),
+    // Loader: RED4ext/src/dll/Systems/PluginSystem.cpp `#define MINIMUM_SDK_VERSION RED4EXT_V1_SDK_VERSION_1_0_0_COMPAT_0_5_0`.
+    MINIMUM:SEMVER(0,5,0)});
+  // ---- Runtime versions (Api/v1/Runtime.hpp), header order ----
+  const runtimeRows=[["1_50",58,35694],["1_50_HOTFIX_1",58,60196],["1_50_HOTFIX_2",58,63411],["1_52",59,40169],["1_52_HOTFIX_1",60,1056],
+    ["1_60",64,38113],["1_61",66,28510],["1_61_HOTFIX_1",68,49653],["1_62",70,58535],["1_62_HOTFIX_1",71,13361],["1_63",72,45053],
+    ["1_63_HOTFIX_1",72,54038],["2_00",74,53121],["2_01",74,63017],["2_02",75,25522],["2_10",76,4238],["2_11",76,41558],["2_12",76,55031],
+    ["2_12_HOTFIX_1",76,64179],["2_13",77,64623],["2_20",78,41888],["2_21",78,57301],["2_30",80,33925],["2_31",80,51928],["2_50",88,46235]];
+  const labelOf=key=>{const m=/^(\d)_(\d\d)(?:_HOTFIX_(\d+))?$/.exec(key);return m[1]+"."+m[2]+(m[3]?" Hotfix "+m[3]:"");};
+  const RuntimeVersionList=freeze(runtimeRows.map(([key,build,revision])=>freeze({key,label:labelOf(key),macro:"RED4EXT_V1_RUNTIME_VERSION_"+key,fileVer:FILEVER(3,0,build,revision)})));
+  const runtimeTable={};for(const e of RuntimeVersionList)runtimeTable[e.key]=e.fileVer;
+  runtimeTable.INDEPENDENT=FILEVER(U16,U16,U16,U16);
+  runtimeTable.LATEST=runtimeTable["2_50"];
+  const RuntimeVersions=freeze(runtimeTable);
+  const IsRuntimeIndependent=v=>CompareFileVerRaw(v,RuntimeVersions.INDEPENDENT)===0;
+  // Accepts only names that map 1:1 to a header key: "2.12", "2.12 Hotfix 1" (case-insensitive) or the key itself.
+  function FindRuntimeByPatch(patch){
+    if(typeof patch!=="string"||patch.length>32)return null;
+    const s=patch.trim();let key=null,m;
+    if((m=/^(\d)\.(\d\d)(?:\s+hotfix\s+([1-9]\d?))?$/i.exec(s)))key=m[1]+"_"+m[2]+(m[3]?"_HOTFIX_"+m[3]:"");
+    else if(/^\d_\d\d(?:_HOTFIX_[1-9]\d?)?$/.test(s))key=s;
+    return key&&RuntimeVersionList.find(e=>e.key===key)||null;
+  }
+  const FindRuntimeByFileVer=v=>{rawFile(v);return RuntimeVersionList.find(e=>CompareFileVerRaw(e.fileVer,v)===0)||null;};
+  // ---- Enums ----
+  const EMainReason=freeze({Load:0,Unload:1});
+  const EGameStateType=freeze({BaseInitialization:0,Initialization:1,Running:2,Shutdown:3});
+  const ERTTIType=freeze({Name:0,Fundamental:1,Class:2,Array:3,Simple:4,Enum:5,StaticArray:6,NativeArray:7,Pointer:8,Handle:9,WeakHandle:10,
+    ResourceReference:11,ResourceAsyncReference:12,BitField:13,LegacySingleChannelCurve:14,ScriptReference:15,FixedArray:16});
+  const EEngineState=freeze({Idle:0,BaseInitialization:1,Initialization:2,Running:3});
+  const ProxyType=freeze({Invalid:0,PhysicalSystem:1,CharacterController:2,Destruction:3,ParticleSystem:4,Trigger:5,Cloth:6,WorldCollision:7,
+    Terrain:8,SimpleCollider:9,AggregateSystem:10,CharacterObstacle:11,Ragdoll:12,FoliageDestruction:13});
+  const SimulationType=freeze({Static:0,Dynamic:1,Kinematic:2,Invalid:3});
+  const enumValue=(e,v,name)=>{if(!Object.values(e).includes(v))throw Error("Invalid "+name);return v;};
+  // ---- EntityID (Scripting/Natives/entEntityID.hpp) ----
+  const DYN_UPPER="16777215",PERS_LO="9000000",PERS_HI="10000000";
+  const hashOf=v=>isObj(v)?u64(v.hash,"EntityID.hash"):u64(v,"EntityID.hash");
+  const EntityID=freeze({
+    DynamicUpperBound:0xFFFFFF,PersistableLowerBound:9000000,PersistableUpperBound:10000000,
+    Create:(hash=0)=>freeze({hash:u64(hash,"EntityID.hash")}),
+    IsDefined:v=>hashOf(v)!=="0",
+    IsDynamic:v=>{const h=hashOf(v);return h!=="0"&&cmpDecimal(h,DYN_UPPER)<=0;},
+    IsStatic:v=>{const h=hashOf(v);return h!=="0"&&cmpDecimal(h,DYN_UPPER)>0;},
+    IsPersistable:v=>{const h=hashOf(v);return cmpDecimal(h,PERS_LO)>=0&&cmpDecimal(h,PERS_HI)<0;},
+    IsTransient:v=>{const h=hashOf(v);return h!=="0"&&!(cmpDecimal(h,PERS_LO)>=0&&cmpDecimal(h,PERS_HI)<0);},
+    Compare:(a,b)=>cmpDecimal(hashOf(a),hashOf(b)),
+    Equals:(a,b)=>hashOf(a)===hashOf(b),
+    ToUint32:v=>{const l=limbs(hashOf(v));return l[1]*65536+l[0];}
+  });
+  // ---- PersistentID (Scripting/Natives/gamePersistentID.hpp) ----
+  const MAGIC=[0xE995,0x5BD1,0xA793,0xC6A4]; // 0xC6A4A7935BD1E995
+  const pid=v=>{if(!isObj(v)||!isObj(v.entityID))throw Error("Expected PersistentID");return {e:hashOf(v.entityID),c:u64(v.componentName,"PersistentID.componentName")};};
+  const PersistentID=freeze({
+    Create:(entityID=0,componentName=0)=>freeze({entityID:freeze({hash:hashOf(entityID)}),componentName:u64(componentName,"PersistentID.componentName")}),
+    IsDefined:v=>pid(v).e!=="0",
+    IsEntity:v=>pid(v).c==="0",
+    IsComponent:v=>pid(v).c!=="0",
+    // GetHash: magic * (e ^ (magic * ((magic * c) ^ ((magic * c) >> 47)))) mod 2^64 for components, entity hash otherwise.
+    GetHash:v=>{const {e,c}=pid(v);if(c==="0")return e;const mc=mul64(MAGIC,limbs(c));return decimal(mul64(MAGIC,xor64(limbs(e),mul64(MAGIC,xor64(mc,shr64(mc,47))))));},
+    Equals:(a,b)=>{a=pid(a);b=pid(b);return a.e===b.e&&a.c===b.c;}
+  });
+  // ---- TweakDBID / ItemID (NativeTypes.hpp, NativeTypes-inl.hpp) ----
+  function tdbValue(v){
+    if(isObj(v)){if(own(v,"value"))return u64(v.value,"TweakDBID");return String(uint(v.hash,U32,"TweakDBID.hash")+uint(v.length,U8,"TweakDBID.length")*4294967296);}
+    return u64(v,"TweakDBID");
+  }
+  // Layout: hash (bytes 0-3), length (byte 4), tdbOffsetBE[0..2] (bytes 5-7). Name -> CRC32 lives in hashing.js (TweakDBID.FromName).
+  const tdbParts=v=>{const l=limbs(tdbValue(v));return {l,hash:l[1]*65536+l[0],length:l[2]&0xFF,be:[l[2]>>>8,l[3]&0xFF,l[3]>>>8]};};
+  // NativeTypes-inl.hpp operator</>/==: hash first, then length; tdbOffsetBE is ignored.
+  const tdbCompare=(a,b)=>{a=tdbParts(a);b=tdbParts(b);return a.hash!==b.hash?(a.hash<b.hash?-1:1):a.length!==b.length?(a.length<b.length?-1:1):0;};
+  const TweakDBID=freeze({
+    Create:v=>tdbValue(v),
+    Decompose:v=>{const p=tdbParts(v);return freeze({hash:p.hash,length:p.length,tdbOffsetBE:freeze(p.be)});},
+    IsValid:v=>{const p=tdbParts(v);return p.hash!==0&&p.length!==0;},
+    HasTDBOffset:v=>tdbParts(v).be.some(x=>x!==0),
+    // ToTDBOffset: bytes BE[2],BE[1],BE[0] into the low three bytes of an int32 (top byte 0), so 0..0xFFFFFF.
+    ToTDBOffset:v=>{const b=tdbParts(v).be;return b[0]*65536+b[1]*256+b[2];},
+    // SetTDBOffset(int32): stores the low three bytes big-endian; the top byte is dropped as upstream does.
+    SetTDBOffset:(v,offset)=>{const p=tdbParts(v),o=int(offset,-2147483648,2147483647,"TweakDBID.tdbOffset")>>>0;
+      return decimal([p.l[0],p.l[1],p.length|(((o>>>16)&0xFF)<<8),((o>>>8)&0xFF)|((o&0xFF)<<8)]);},
+    Compare:tdbCompare,
+    Equals:(a,b)=>tdbCompare(a,b)===0,
+    Lt:(a,b)=>tdbCompare(a,b)<0,Gt:(a,b)=>tdbCompare(a,b)>0
+  });
+  // Create fills omitted fields with 0; IsValid/Equals require every field to be present and in range.
+  const ritem=(v,def)=>{if(!isObj(v))throw Error("Expected ItemID");const g=k=>def&&v[k]===undefined?0:v[k];
+    return {tdbid:tdbValue(g("tdbid")),rngSeed:uint(g("rngSeed"),U32,"ItemID.rngSeed"),uniqueCounter:uint(g("uniqueCounter"),U16,"ItemID.uniqueCounter"),
+      structure:uint(g("structure"),U8,"ItemID.structure"),flags:uint(g("flags"),U8,"ItemID.flags")};};
+  const ItemID=freeze({
+    // rngSeed has no default in the SDK; 0 mirrors value-initialized ItemID{} (which IsValid rejects).
+    Create:(fields={})=>freeze(ritem(fields,true)),
+    IsValid:v=>{v=ritem(v);return TweakDBID.IsValid(v.tdbid)&&v.rngSeed!==0;},
+    // Port helper: upstream ItemID has no operator==. tdbid uses TweakDBID::operator== (hash+length, offset ignored); other fields exact.
+    Equals:(a,b)=>{a=ritem(a);b=ritem(b);return TweakDBID.Equals(a.tdbid,b.tdbid)&&["rngSeed","uniqueCounter","structure","flags"].every(k=>a[k]===b[k]);}
+  });
+  // ---- Opaque native value types (NativeTypes.hpp): int64 unkXX fields, semantics unknown upstream too ----
+  const opaque=(name,keys)=>freeze({
+    Fields:freeze(keys.slice()),
+    Create:(...vals)=>{const o={};keys.forEach((k,i)=>o[k]=i64(vals[i]??0,name+"."+k));return freeze(o);},
+    Equals:(a,b)=>{if(!isObj(a)||!isObj(b))throw Error("Expected "+name);return keys.every(k=>i64(a[k],name+"."+k)===i64(b[k],name+"."+k));}
+  });
+  const CDateTime=opaque("CDateTime",["unk00"]),CGUID=opaque("CGUID",["unk00","unk08"]),CRUID=opaque("CRUID",["unk00"]),
+    CRUIDRef=opaque("CRUIDRef",["unk00"]),EditorObjectID=opaque("EditorObjectID",["unk00","unk08","unk10","unk18"]);
+  // ---- Math (float storage, each operation rounded to float like C++ float arithmetic) ----
+  const F=Math.fround;
+  const flt=(v,name)=>{if(typeof v!=="number"||!Number.isFinite(v)||!Number.isFinite(F(v)))throw Error("Invalid "+name);return F(v);};
+  const mk=(name,keys,defs)=>(...vals)=>{const o={};keys.forEach((k,i)=>o[k]=flt(vals[i]??defs[i],name+"."+k));return freeze(o);};
+  const from=(name,keys)=>v=>{if(!isObj(v))throw Error("Expected "+name);const o={};for(const k of keys)o[k]=flt(v[k],name+"."+k);return o;};
+  const V2=mk("Vector2",["X","Y"],[0,0]),V3=mk("Vector3",["X","Y","Z"],[0,0,0]),V4=mk("Vector4",["X","Y","Z","W"],[0,0,0,0]);
+  const Q=mk("Quaternion",["i","j","k","r"],[0,0,0,1]),EA=mk("EulerAngles",["Roll","Pitch","Yaw"],[0,0,0]);
+  const r2=from("Vector2",["X","Y"]),r3=from("Vector3",["X","Y","Z"]),r4=from("Vector4",["X","Y","Z","W"]),rq=from("Quaternion",["i","j","k","r"]),re=from("EulerAngles",["Roll","Pitch","Yaw"]);
+  const sum=(...xs)=>xs.reduce((a,x)=>F(a+x));
+  const vecOps=(read,make,keys)=>{
+    const map2=(a,b,f)=>{a=read(a);b=read(b);return make(...keys.map(k=>F(f(a[k],b[k]))));};
+    const dot=(a,b)=>{a=read(a);b=read(b);return sum(...keys.map(k=>F(a[k]*b[k])));};
+    const mag=a=>F(Math.sqrt(dot(a,a)));
+    const scale=(a,s)=>{a=read(a);s=flt(s,"scalar");return make(...keys.map(k=>F(a[k]*s)));};
+    return {Create:make,Add:(a,b)=>map2(a,b,(x,y)=>x+y),Sub:(a,b)=>map2(a,b,(x,y)=>x-y),Mul:(a,b)=>map2(a,b,(x,y)=>x*y),
+      Neg:a=>{a=read(a);return make(...keys.map(k=>-a[k]));},Scale:scale,Dot:dot,Magnitude:mag,Length:mag,
+      Distance:(a,b)=>mag(map2(a,b,(x,y)=>x-y)),
+      Normalize:a=>{const m=mag(a);if(m===0)return make(...keys.map(k=>read(a)[k]));return scale(a,F(1/m));},
+      Equals:(a,b)=>{a=read(a);b=read(b);return keys.every(k=>a[k]===b[k]);},
+      Min:(a,b)=>map2(a,b,(x,y)=>y<x?y:x),Max:(a,b)=>map2(a,b,(x,y)=>x<y?y:x)}; // std::min/std::max operand selection
+  };
+  const cross3=(a,b)=>[F(F(a.Y*b.Z)-F(a.Z*b.Y)),F(F(a.Z*b.X)-F(a.X*b.Z)),F(F(a.X*b.Y)-F(a.Y*b.X))];
+  const Vec2=freeze(Object.assign(vecOps(r2,V2,["X","Y"]),{Cross:(a,b)=>{a=r2(a);b=r2(b);return F(F(a.X*b.Y)-F(a.Y*b.X));}}));
+  const Vec3=freeze(Object.assign(vecOps(r3,V3,["X","Y","Z"]),{Cross:(a,b)=>V3(...cross3(r3(a),r3(b)))}));
+  const v4base=vecOps(r4,V4,["X","Y","Z","W"]);
+  const Vec4=freeze(Object.assign(v4base,{
+    Cross:(a,b)=>V4(...cross3(r4(a),r4(b)),0),
+    // operator/(float) and operator/(const Vector4&) (component-wise). Division by zero yields +-Infinity/NaN as IEEE float does and is rejected.
+    Div:(a,s)=>{a=r4(a);const d=typeof s==="number"?(f=>({X:f,Y:f,Z:f,W:f}))(flt(s,"scalar")):r4(s);return V4(F(a.X/d.X),F(a.Y/d.Y),F(a.Z/d.Z),F(a.W/d.W));},
+    Normalized:a=>{const m=v4base.Magnitude(a);return m!==0?Vec4.Div(a,m):V4(...Object.values(r4(a)));},
+    FromVector3:(v,w=1)=>{v=r3(v);return V4(v.X,v.Y,v.Z,w);},
+    AsVector3:a=>{a=r4(a);return V3(a.X,a.Y,a.Z);}
+  }));
+  const qmul=(a,b)=>[sum(F(a.r*b.i),F(a.i*b.r),F(a.j*b.k),F(-F(a.k*b.j))),sum(F(a.r*b.j),F(a.j*b.r),F(a.k*b.i),F(-F(a.i*b.k))),
+    sum(F(a.r*b.k),F(a.k*b.r),F(a.i*b.j),F(-F(a.j*b.i))),sum(F(a.r*b.r),F(-F(a.i*b.i)),F(-F(a.j*b.j)),F(-F(a.k*b.k)))];
+  const qscale=(q,s)=>Q(F(q.i*s),F(q.j*s),F(q.k*s),F(q.r*s));
+  const qmag2=q=>sum(F(q.i*q.i),F(q.j*q.j),F(q.k*q.k),F(q.r*q.r));
+  const qnorm=q=>{const m=F(Math.sqrt(qmag2(q)));return m!==0?qscale(q,F(1/m)):Q(q.i,q.j,q.k,q.r);};
+  const DEG=Math.PI/180;
+  const Quat=freeze({
+    Create:Q,Identity:()=>Q(0,0,0,1),
+    Multiply:(a,b)=>Q(...qmul(rq(a),rq(b))),
+    Conjugate:q=>{q=rq(q);return Q(-q.i,-q.j,-q.k,q.r);},
+    MagnitudeSquared:q=>qmag2(rq(q)),Magnitude:q=>F(Math.sqrt(qmag2(rq(q)))),
+    Normalize:q=>qnorm(rq(q)),Normalized:q=>qnorm(rq(q)),
+    Inverse:q=>{q=rq(q);return qscale({i:-q.i,j:-q.j,k:-q.k,r:q.r},F(1/qmag2(q)));},
+    Equals:(a,b)=>{a=rq(a);b=rq(b);return a.i===b.i&&a.j===b.j&&a.k===b.k&&a.r===b.r;},
+    // Quaternion::Transform: t = 2*(q x v); v + t*q.W + (q x t), q normalized.
+    Transform:(q,v)=>{const n=qnorm(rq(q)),qv={X:n.i,Y:n.j,Z:n.k},a=r4(v);
+      const t=cross3(qv,a).map(x=>F(x*2)),tv={X:t[0],Y:t[1],Z:t[2]},c=cross3(qv,tv);
+      // W: v.W + t.W*q.W + 0.f with t.W = 0.f*2 (Vector4::Cross sets W to 0.f); kept as an expression for exact signed zeros.
+      return V4(sum(a.X,F(t[0]*n.r),c[0]),sum(a.Y,F(t[1]*n.r),c[1]),sum(a.Z,F(t[2]*n.r),c[2]),sum(a.W,F(0*n.r),0));},
+    AxisX:q=>{const {i,j,k,r}=rq(q);return V3(F(1-F(2*F(F(j*j)+F(k*k)))),F(2*F(F(i*j)+F(r*k))),F(2*F(F(i*k)-F(r*j))));},
+    AxisY:q=>{const {i,j,k,r}=rq(q);return V3(F(2*F(F(i*j)-F(r*k))),F(1-F(2*F(F(i*i)+F(k*k)))),F(2*F(F(j*k)+F(r*i))));},
+    AxisZ:q=>{const {i,j,k,r}=rq(q);return V3(F(2*F(F(i*k)+F(r*j))),F(2*F(F(j*k)-F(r*i))),F(1-F(2*F(F(i*i)+F(j*j)))));},
+    // Port convention (not in the SDK): degrees, Z-up, q = Rz(Yaw) * Rx(Pitch) * Ry(Roll), computed in double then stored as float.
+    FromEuler:e=>{e=re(e);const h=x=>[Math.sin(x*DEG/2),Math.cos(x*DEG/2)];const [sy,cy]=h(e.Yaw),[sp,cp]=h(e.Pitch),[sr,cr]=h(e.Roll);
+      const m=(a,b)=>({i:a.r*b.i+a.i*b.r+a.j*b.k-a.k*b.j,j:a.r*b.j+a.j*b.r+a.k*b.i-a.i*b.k,k:a.r*b.k+a.k*b.r+a.i*b.j-a.j*b.i,r:a.r*b.r-a.i*b.i-a.j*b.j-a.k*b.k});
+      const q=m(m({i:0,j:0,k:sy,r:cy},{i:sp,j:0,k:0,r:cp}),{i:0,j:sr,k:0,r:cr});return Q(q.i,q.j,q.k,q.r);},
+    ToEuler:q=>{let {i:x,j:y,k:z,r:w}=rq(q);const n=Math.hypot(x,y,z,w);if(n===0)throw Error("Invalid Quaternion");x/=n;y/=n;z/=n;w/=n;
+      const r21=Math.max(-1,Math.min(1,2*(y*z+w*x))),pitch=Math.asin(r21);let yaw,roll;
+      if(Math.abs(r21)>0.9999999){roll=0;yaw=Math.atan2(2*(x*y+w*z),1-2*(y*y+z*z));}
+      else{yaw=Math.atan2(-2*(x*y-w*z),1-2*(x*x+z*z));roll=Math.atan2(-2*(x*z-w*y),1-2*(x*x+y*y));}
+      return EA(roll/DEG,pitch/DEG,yaw/DEG);}
+  });
+  const EulerAngles=freeze({Create:EA,Equals:(a,b)=>{a=re(a);b=re(b);return a.Roll===b.Roll&&a.Pitch===b.Pitch&&a.Yaw===b.Yaw;}});
+  // Transform.hpp: position is a Vector4 with W forced to 0.
+  const posOf=p=>{if(!isObj(p))throw Error("Expected position");return own(p,"W")?r4(p):Object.assign(r3(p),{W:0});};
+  const mkT=(p,o)=>{p=posOf(p);o=rq(o);return freeze({position:V4(p.X,p.Y,p.Z,0),orientation:Q(o.i,o.j,o.k,o.r)});};
+  const rt=t=>{if(!isObj(t))throw Error("Expected Transform");return mkT(t.position,t.orientation);};
+  const Transform=freeze({
+    Create:(position={X:0,Y:0,Z:0,W:0},orientation={i:0,j:0,k:0,r:1})=>mkT(position,orientation),
+    Multiply:(a,b)=>{a=rt(a);b=rt(b);return mkT(Vec4.Add(Quat.Transform(b.orientation,a.position),b.position),Quat.Normalized(Quat.Multiply(b.orientation,a.orientation)));},
+    Inverse:t=>{t=rt(t);const inv=Quat.Conjugate(t.orientation);return mkT(Quat.Transform(inv,Vec4.Neg(t.position)),inv);},
+    Equals:(a,b)=>{a=rt(a);b=rt(b);return Vec4.Equals(a.position,b.position)&&Quat.Equals(a.orientation,b.orientation);}
+  });
+  const mkBox=(mn,mx)=>freeze({Min:Vec4.Create(...Object.values(r4(mn))),Max:Vec4.Create(...Object.values(r4(mx)))});
+  const rb=b=>{if(!isObj(b))throw Error("Expected Box");return mkBox(b.Min,b.Max);};
+  const Box=freeze({
+    Create:(mn=V4(),mx=V4())=>mkBox(mn,mx),
+    FromCenter:(c,h)=>{h=flt(h,"halfExtents");const e=V4(h,h,h,0);return mkBox(Vec4.Sub(c,e),Vec4.Add(c,e));},
+    Union:(a,b)=>{a=rb(a);b=rb(b);return mkBox(Vec4.Min(a.Min,b.Min),Vec4.Max(a.Max,b.Max));},
+    Translate:(b,p)=>{b=rb(b);return mkBox(Vec4.Add(b.Min,p),Vec4.Add(b.Max,p));},
+    Sub:(b,p)=>{b=rb(b);return mkBox(Vec4.Sub(b.Min,p),Vec4.Sub(b.Max,p));},
+    // operator*(const Quaternion&): AABB of the rotated box from normalized-quaternion axes; Vector3 results widen to Vector4 with W = 1.
+    Rotate:(b,q)=>{b=rb(b);const rn=Quat.Normalized(q),ax=[Quat.AxisX(rn),Quat.AxisY(rn),Quat.AxisZ(rn)];
+      const lo=[],hi=[];["X","Y","Z"].forEach((k,i)=>{const p1=Vec3.Scale(ax[i],b.Min[k]),p2=Vec3.Scale(ax[i],b.Max[k]);lo.push(Vec3.Min(p1,p2));hi.push(Vec3.Max(p1,p2));});
+      const pMin=Vec3.Add(Vec3.Add(lo[0],lo[1]),lo[2]),pMax=Vec3.Add(Vec3.Add(hi[0],hi[1]),hi[2]);
+      return mkBox(Vec4.FromVector3(pMin,1),Vec4.FromVector3(pMax,1));},
+    Scale:(b,s)=>{b=rb(b);return typeof s==="number"?mkBox(Vec4.Scale(b.Min,s),Vec4.Scale(b.Max,s)):mkBox(Vec4.Mul(b.Min,s),Vec4.Mul(b.Max,s));},
+    GetCenter:b=>{b=rb(b);return Vec4.Scale(Vec4.Add(b.Max,b.Min),0.5);},
+    GetExtents:b=>{b=rb(b);return Vec4.Scale(Vec4.Sub(b.Max,b.Min),0.5);},
+    GetSize:b=>{b=rb(b);return Vec4.Sub(b.Max,b.Min);},
+    IsZeroSize:b=>{b=rb(b);return Vec4.Equals(b.Max,b.Min);},
+    IsValid:b=>{b=rb(b);return b.Max.X>=b.Min.X&&b.Max.Y>=b.Min.Y&&b.Max.Z>=b.Min.Z;},
+    // Port helper (not in Box.hpp): inclusive X/Y/Z containment; W ignored.
+    Contains:(b,p)=>{b=rb(b);p=own(p||{},"W")?r4(p):r3(p);return ["X","Y","Z"].every(k=>p[k]>=b.Min[k]&&p[k]<=b.Max[k]);},
+    Equals:(a,b)=>{a=rb(a);b=rb(b);return Vec4.Equals(a.Min,b.Min)&&Vec4.Equals(a.Max,b.Max);}
+  });
+  // Upstream PascalCase/upper fields <-> core.js builtinStructs transport fields.
+  const transportMap=freeze({Vector2:[["X","x"],["Y","y"]],Vector3:[["X","x"],["Y","y"],["Z","z"]],Vector4:[["X","x"],["Y","y"],["Z","z"],["W","w"]],
+    Quaternion:[["i","i"],["j","j"],["k","k"],["r","r"]],EulerAngles:[["Roll","roll"],["Pitch","pitch"],["Yaw","yaw"]]});
+  const conv=(type,v,dir)=>{if(!own(transportMap,type))throw Error("Unknown transport type: "+type);if(!isObj(v))throw Error("Expected "+type);
+    const o={};for(const p of transportMap[type])o[p[1-dir]]=flt(v[p[dir]],type+"."+p[dir]);return freeze(o);};
+  const ToTransport=(type,v)=>conv(type,v,0),FromTransport=(type,v)=>conv(type,v,1);
+  // ---- WorldPosition / FixedPoint (WorldPosition.hpp, Generated/FixedPoint.hpp) ----
+  // static_cast<int32_t>(float * (2 << 16)): float product, truncation toward zero; out-of-range is UB upstream, rejected here.
+  const SCALE=2<<16;
+  const fixed=(f,name)=>{const x=Math.trunc(F(F(f)*SCALE));if(x<-2147483648||x>2147483647)throw Error("Out of range "+name);return freeze({Bits:x|0});};
+  const bits=(v,name)=>{if(!isObj(v))throw Error("Expected FixedPoint");return int(v.Bits,-2147483648,2147483647,name);};
+  const rw=w=>{if(!isObj(w))throw Error("Expected WorldPosition");return [bits(w.x,"x.Bits"),bits(w.y,"y.Bits"),bits(w.z,"z.Bits")];};
+  const WorldPosition=freeze({
+    Scale:SCALE,
+    Create:(x=0,y=0,z=0)=>freeze({x:freeze({Bits:int(x,-2147483648,2147483647,"x.Bits")}),y:freeze({Bits:int(y,-2147483648,2147483647,"y.Bits")}),z:freeze({Bits:int(z,-2147483648,2147483647,"z.Bits")})}),
+    FromVector3:v=>{v=r3(v);return freeze({x:fixed(v.X,"X"),y:fixed(v.Y,"Y"),z:fixed(v.Z,"Z")});},
+    FromVector4:v=>{v=r4(v);return freeze({x:fixed(v.X,"X"),y:fixed(v.Y,"Y"),z:fixed(v.Z,"Z")});},
+    ToVector3:w=>V3(...rw(w).map(b=>F(F(b)/SCALE))),
+    ToVector4:w=>V4(...rw(w).map(b=>F(F(b)/SCALE)),0)
+  });
+  // ---- GameTime (GameTime.hpp, GameTime-inl.hpp): uint32 seconds, uint32 wrap-around arithmetic ----
+  const DAY=86400,HOUR=3600,MIN=60;
+  const gsec=t=>{if(!isObj(t))throw Error("Expected GameTime");return uint(t.seconds,U32,"GameTime.seconds");};
+  const gt=s=>freeze({seconds:s>>>0});
+  const addMul=(s,n,unit,name)=>gt((s+(Math.imul(uint(n,U32,name),unit)>>>0))>>>0);
+  const setTime=(d,h,m,s)=>addMul(addMul(addMul(addMul(0,d,DAY,"day").seconds,h,HOUR,"hour").seconds,m,MIN,"minute").seconds,s,1,"second");
+  const pad=n=>(n<10?"0":"")+n;
+  const GameTime=freeze({
+    OneSecond:1,OneMinute:MIN,OneHour:HOUR,OneDay:DAY,
+    Create:(seconds=0)=>gt(uint(seconds,U32,"GameTime.seconds")),
+    FromHMS:(h,m,s)=>setTime(0,h,m,s),
+    FromDHMS:(d,h,m,s)=>setTime(d,h,m,s),
+    ToSeconds:gsec,
+    GetDay:t=>Math.floor(gsec(t)/DAY),GetHour:t=>Math.floor((gsec(t)%DAY)/HOUR),GetMinute:t=>Math.floor((gsec(t)%HOUR)/MIN),GetSecond:t=>gsec(t)%MIN,
+    AddDays:(t,n)=>addMul(gsec(t),n,DAY,"days"),AddHours:(t,n)=>addMul(gsec(t),n,HOUR,"hours"),
+    AddMinutes:(t,n)=>addMul(gsec(t),n,MIN,"minutes"),AddSeconds:(t,n)=>addMul(gsec(t),n,1,"seconds"),
+    SetDay:(t,d)=>{gsec(t);return setTime(d,GameTime.GetHour(t),GameTime.GetMinute(t),GameTime.GetSecond(t));},
+    SetHour:(t,h)=>{gsec(t);return setTime(GameTime.GetDay(t),h,GameTime.GetMinute(t),GameTime.GetSecond(t));},
+    SetMinute:(t,m)=>{gsec(t);return setTime(GameTime.GetDay(t),GameTime.GetHour(t),m,GameTime.GetSecond(t));},
+    SetSecond:(t,s)=>{gsec(t);return setTime(GameTime.GetDay(t),GameTime.GetHour(t),GameTime.GetMinute(t),s);},
+    SetTime:(d,h,m,s)=>setTime(d,h,m,s),
+    // "D HH:MM:SS" as std::setfill('0') << std::setw(2) in GameTime::ToString.
+    ToString:t=>GameTime.GetDay(t)+" "+pad(GameTime.GetHour(t))+":"+pad(GameTime.GetMinute(t))+":"+pad(GameTime.GetSecond(t)),
+    Compare:(a,b)=>Math.sign(gsec(a)-gsec(b)),Equals:(a,b)=>gsec(a)===gsec(b)
+  });
+  // ---- EngineTime (EngineTime.hpp): uint64 QueryPerformanceCounter ticks ----
+  const eticks=t=>{if(!isObj(t))throw Error("Expected EngineTime");return u64(t.ticks,"EngineTime.ticks");};
+  const EngineTime=freeze({
+    Create:(ticks=0)=>freeze({ticks:u64(ticks,"EngineTime.ticks")}),
+    Add:(t,ticks)=>freeze({ticks:decimal(add64(limbs(eticks(t)),limbs(isObj(ticks)?eticks(ticks):u64(ticks,"ticks"))))}),
+    Compare:(a,b)=>cmpDecimal(eticks(a),eticks(b)),
+    Equals:(a,b)=>eticks(a)===eticks(b),
+    // Frequency must come from the caller; no QPC frequency is assumed.
+    ToSeconds:(t,qpcFrequency)=>{if(!Number.isSafeInteger(qpcFrequency)||qpcFrequency<=0)throw Error("qpcFrequency must be a positive integer");return toNumber(limbs(eticks(t)))/qpcFrequency;}
+  });
+  // ---- Physics value shapes (physicsTraceResult.hpp, physicsFilterData.hpp). Tracing itself is unavailable. ----
+  const mask=(v,name)=>{v=v??{};if(!isObj(v))throw Error("Expected "+name);return freeze({mask1:u64(v.mask1??0,name+".mask1"),mask2:u64(v.mask2??0,name+".mask2")});};
+  const PhysicsTrace=freeze({
+    ProxyType,SimulationType,
+    TraceResult:(f={})=>{if(!isObj(f))throw Error("Expected TraceResult");return freeze({
+      position:V3(...Object.values(r3(f.position??{X:0,Y:0,Z:0}))),normal:V3(...Object.values(r3(f.normal??{X:0,Y:0,Z:0}))),
+      material:u64(f.material??0,"TraceResult.material"),transform:f.transform===undefined?Transform.Create():rt(f.transform),
+      unk40:u64(f.unk40??0,"TraceResult.unk40"),proxyID:uint(f.proxyID??0,U32,"TraceResult.proxyID"),actorIndex:uint(f.actorIndex??0,U32,"TraceResult.actorIndex"),
+      shapeIndex:uint(f.shapeIndex??0,U32,"TraceResult.shapeIndex"),distance:flt(f.distance??0,"TraceResult.distance"),flags:uint(f.flags??0,U8,"TraceResult.flags"),
+      proxyType:enumValue(ProxyType,f.proxyType??0,"TraceResult.proxyType"),simulationType:enumValue(SimulationType,f.simulationType??0,"TraceResult.simulationType")});},
+    // customFilterData is Handle<CustomFilterData>; only an empty handle (null) is representable as a value.
+    FilterData:(f={})=>{if(!isObj(f))throw Error("Expected FilterData");if(f.customFilterData!=null)throw Error("FilterData.customFilterData: native handles are not representable");
+      return freeze({queryFilter:mask(f.queryFilter,"queryFilter"),simulationFilter:mask(f.simulationFilter,"simulationFilter"),preset:u64(f.preset??0,"FilterData.preset"),customFilterData:null});},
+    Trace(){throw Error("Physics trace unavailable: CyberMP documents no physics query API");}
+  });
+  // ---- Utils.hpp AlignUp/AlignDown on non-negative safe integers; alignment must be a power of two ----
+  const IsPowerOfTwo=v=>Number.isSafeInteger(v)&&v>0&&2**Math.round(Math.log2(v))===v;
+  const align=(n,a)=>{if(!Number.isSafeInteger(n)||n<0)throw Error("Invalid value");if(!IsPowerOfTwo(a))throw Error("Alignment must be a power of two");return a;};
+  const AlignDown=(n,a)=>{align(n,a);return n-n%a;};
+  const AlignUp=(n,a)=>{align(n,a);if(!Number.isSafeInteger(n+(a-1)))throw Error("AlignUp overflow");return AlignDown(n+(a-1),a);};
+  return freeze({
+    ApiVersion,SdkVersion,SemVerPrerelease,SEMVER,SEMVER_EX,FILEVER,
+    FormatSemVer,FormatFileVer,SemVerOps,PrereleaseOps,FileVerOps,SemVerOpsRaw,PrereleaseOpsRaw,
+    CompareSemVerRaw,CompareSemVerPrereleaseRaw,CompareFileVerRaw,
+    RuntimeVersions,RuntimeVersionList,IsRuntimeIndependent,FindRuntimeByPatch,FindRuntimeByFileVer,
+    EMainReason,EGameStateType,ERTTIType,EEngineState,
+    EntityID,PersistentID,TweakDBID,ItemID,CDateTime,CGUID,CRUID,CRUIDRef,EditorObjectID,
+    Vector2:Vec2,Vector3:Vec3,Vector4:Vec4,Vec2,Vec3,Vec4,Quaternion:Quat,Quat,EulerAngles,Transform,Box,
+    ToTransport,FromTransport,WorldPosition,GameTime,EngineTime,PhysicsTrace,
+    AlignUp,AlignDown,IsPowerOfTwo
+  });
+}
+
+// RED4ext.SDK container, string, buffer, handle, sync, stream and job adaptations (both sides).
+// Pure JS: no host calls, no allocator, no threads. Upstream method names are kept in PascalCase.
+// What is exact and what is adapted is listed per type in docs/SDK-CONTAINERS.md.
+// Bundled in both resources (tools/build.cjs SHARED); core.js exposes it as sdk.containers, sdk.jobs and sdk.fileStreams.
+const RED4extMPContainers = (() => {
+  const MAX_ELEMENTS = 1000000, MAX_BYTES = 16 * 1024 * 1024, MAX_JOBS = 10000, MAX_DEPS = 10000;
+  const MAX_READERS = 127; // SharedSpinLock keeps readers in a signed 8-bit state; -1 means exclusive.
+  const U64_MAX = "18446744073709551615";
+  const DEFERRED_MSG = "DeferredDataBuffer unavailable: CyberMP has no documented engine IO";
+  const bannedFns = ["AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction"];
+  const hasBigInt = typeof BigInt === "function" && typeof DataView.prototype.getBigUint64 === "function";
+  const tag = value => Object.prototype.toString.call(value);
+  const isU8 = value => tag(value) === "[object Uint8Array]";
+  const isTyped = value => ArrayBuffer.isView(value) && tag(value) !== "[object DataView]";
+  const sameValueZero = (a, b) => a === b || (a !== a && b !== b);
+
+  function syncFn(fn, what) {
+    if (typeof fn !== "function" || bannedFns.includes(fn.constructor?.name)) {
+      throw TypeError(what + " must be a synchronous function");
+    }
+    return fn;
+  }
+
+  function index(i, size, what) {
+    if (!Number.isInteger(i) || i < 0 || i >= size) {
+      throw RangeError(what + ": index " + String(i) + " out of range (size " + size + ")");
+    }
+    return i;
+  }
+
+  function count(n, max, what) {
+    if (!Number.isInteger(n) || n < 0 || n > max) throw RangeError(what + ": " + String(n) + " outside 0.." + max);
+    return n;
+  }
+
+  function toList(initial, what) {
+    if (initial === undefined || initial === null) return [];
+    if (!Array.isArray(initial) && !isTyped(initial)) throw TypeError(what + " initial values must be an array");
+    count(initial.length, MAX_ELEMENTS, what + " size");
+    return Array.from(initial);
+  }
+
+  // ---- UTF-8 (manual encoder: lone surrogates become U+FFFD like the engine's converters) ----
+  function codePoints(str, visit) {
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        c = 0x10000 + ((c - 0xd800) << 10) + (str.charCodeAt(++i) - 0xdc00);
+      } else if (c >= 0xd800 && c <= 0xdfff) {
+        c = 0xfffd;
+      }
+      if (visit(c) === false) return;
+    }
+  }
+
+  function utf8Length(str) {
+    let n = 0;
+    codePoints(str, c => { n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; });
+    return n;
+  }
+
+  function utf8Encode(str) {
+    const out = new Uint8Array(utf8Length(str));
+    let p = 0;
+    codePoints(str, c => {
+      if (c < 0x80) out[p++] = c;
+      else if (c < 0x800) { out[p++] = 0xc0 | c >> 6; out[p++] = 0x80 | c & 63; }
+      else if (c < 0x10000) { out[p++] = 0xe0 | c >> 12; out[p++] = 0x80 | c >> 6 & 63; out[p++] = 0x80 | c & 63; }
+      else {
+        out[p++] = 0xf0 | c >> 18; out[p++] = 0x80 | c >> 12 & 63;
+        out[p++] = 0x80 | c >> 6 & 63; out[p++] = 0x80 | c & 63;
+      }
+    });
+    return out;
+  }
+
+  // Code point order equals UTF-8 byte order, i.e. strcmp on the engine's char buffers.
+  function utf8Compare(a, b) {
+    const left = [], right = [];
+    codePoints(a, c => { left.push(c); });
+    codePoints(b, c => { right.push(c); });
+    const n = Math.min(left.length, right.length);
+    for (let i = 0; i < n; i++) if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+    return left.length === right.length ? 0 : left.length < right.length ? -1 : 1;
+  }
+
+  // RED4ext::FNV1a32(const char*) as used by JobFamily::hash: `hash ^= *aText` on an MSVC (signed) char, so
+  // UTF-8 bytes >= 0x80 are sign-extended to 0xFFFFFFxx. The C string ends at NUL; callers reject U+0000.
+  function fnv1a32(str) {
+    let h = 0x811c9dc5;
+    for (const byte of utf8Encode(str)) h = Math.imul(h ^ (byte >= 0x80 ? (0xffffff00 | byte) : byte), 0x01000193) >>> 0;
+    return h >>> 0;
+  }
+
+  // ---- Arrays ----
+  function arrayCore(name, values, grow, make) {
+    const api = {
+      PushBack(value) { grow(values.length + 1); values.push(value); },
+      EmplaceBack(...args) {
+        const value = make ? make(...args) : args[0];
+        grow(values.length + 1);
+        values.push(value);
+        return value;
+      },
+      Insert(i, value) {
+        if (!Number.isInteger(i) || i < 0 || i > values.length) {
+          throw RangeError(name + ".Insert: index " + String(i) + " out of range (size " + values.length + ")");
+        }
+        grow(values.length + 1);
+        values.splice(i, 0, value);
+      },
+      Remove(value) {
+        const i = api.IndexOf(value);
+        if (i < 0) return false;
+        values.splice(i, 1);
+        return true;
+      },
+      RemoveAt(i) {
+        if (!Number.isInteger(i)) throw RangeError(name + ".RemoveAt: index must be an integer");
+        if (i < 0 || i >= values.length) return false;
+        values.splice(i, 1);
+        return true;
+      },
+      Resize(n, fill) {
+        count(n, MAX_ELEMENTS, name + ".Resize");
+        if (n > values.length) {
+          grow(n);
+          while (values.length < n) values.push(fill);
+        } else {
+          values.length = n;
+        }
+      },
+      Contains: value => api.IndexOf(value) >= 0,
+      IndexOf(value) {
+        for (let i = 0; i < values.length; i++) if (sameValueZero(values[i], value)) return i;
+        return -1;
+      },
+      Clear() { values.length = 0; },
+      Size: () => values.length,
+      IsEmpty: () => values.length === 0,
+      Get: i => values[index(i, values.length, name + ".Get")],
+      Set(i, value) { values[index(i, values.length, name + ".Set")] = value; },
+      Front() {
+        if (!values.length) throw RangeError(name + ".Front: array is empty");
+        return values[0];
+      },
+      Back() {
+        if (!values.length) throw RangeError(name + ".Back: array is empty");
+        return values[values.length - 1];
+      },
+      ToArray: () => values.slice(),
+      *[Symbol.iterator]() { for (let i = 0; i < values.length; i++) yield values[i]; }
+    };
+    return api;
+  }
+
+  // Exact DynArray::CalculateGrowth: max(requested, capacity + capacity / 2).
+  const growth = (capacity, requested) => Math.max(requested, capacity + Math.floor(capacity / 2));
+
+  function DynArray(initial, options) {
+    const values = toList(initial, "DynArray");
+    const make = options?.make === undefined ? null : syncFn(options.make, "DynArray make");
+    let capacity = values.length;
+    const reserve = n => {
+      count(n, MAX_ELEMENTS, "DynArray capacity");
+      if (capacity < n) capacity = growth(capacity, n);
+    };
+    const api = arrayCore("DynArray", values, reserve, make);
+    api.Reserve = n => { reserve(n); };
+    api.GetCapacity = () => capacity;
+    api.ShrinkToFit = () => { if (capacity > values.length) capacity = values.length; };
+    return Object.freeze(api);
+  }
+
+  function StaticArray(capacity, initial) {
+    count(capacity, MAX_ELEMENTS, "StaticArray capacity");
+    if (capacity < 1) throw RangeError("StaticArray capacity must be at least 1");
+    const values = toList(initial, "StaticArray");
+    if (values.length > capacity) throw RangeError("StaticArray capacity exceeded");
+    const api = arrayCore("StaticArray", values, n => {
+      if (n > capacity) throw RangeError("StaticArray capacity exceeded");
+    }, null);
+    api.MaxSize = () => capacity;
+    api.GetCapacity = () => capacity;
+    api.IsFull = () => values.length === capacity;
+    return Object.freeze(api);
+  }
+
+  // ---- Ordered containers ----
+  function defaultCompare(a, b) {
+    const type = typeof a;
+    if (type !== typeof b || (type !== "number" && type !== "string" && type !== "bigint")) {
+      throw TypeError("Default comparator needs two numbers, strings or BigInts of the same type");
+    }
+    if (type === "number" && (a !== a || b !== b)) throw TypeError("Default comparator rejects NaN");
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+
+  function comparator(compare, what) {
+    const fn = compare === undefined ? defaultCompare : syncFn(compare, what + " compare");
+    return (a, b) => {
+      const result = fn(a, b);
+      if (typeof result !== "number" || result !== result) throw TypeError(what + " compare must return a number");
+      return result;
+    };
+  }
+
+  // std::lower_bound: first position whose element is not less than value.
+  function lowerBound(list, value, cmp) {
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cmp(list[mid], value) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  function sortedArray(compare, unique) {
+    const name = unique ? "SortedUniqueArray" : "SortedArray";
+    const cmp = comparator(compare, name), values = [];
+    let capacity = 0;
+    function emplace(value, assign) {
+      cmp(value, value); // validates the value even when the array is empty
+      // Emplace_INTERNAL reserves size + 1 before the uniqueness check, so a rejected duplicate still grows.
+      if (values.length + 1 > capacity && values.length < MAX_ELEMENTS) capacity = growth(capacity, values.length + 1);
+      const i = lowerBound(values, value, cmp);
+      if (unique && i < values.length && cmp(values[i], value) === 0) {
+        if (assign) values[i] = value;
+        return false;
+      }
+      count(values.length + 1, MAX_ELEMENTS, name + " size");
+      values.splice(i, 0, value);
+      return true;
+    }
+    function find(value) {
+      const i = lowerBound(values, value, cmp);
+      return i < values.length && cmp(values[i], value) === 0 ? i : -1;
+    }
+    return Object.freeze({
+      Insert: value => emplace(value, false),
+      Emplace: value => emplace(value, false),
+      InsertOrAssign: value => emplace(value, true),
+      Find: find,
+      Contains: value => find(value) >= 0,
+      Remove(value) {
+        const i = find(value);
+        if (i < 0) return false;
+        values.splice(i, 1);
+        return true;
+      },
+      RemoveAt(i) {
+        if (!Number.isInteger(i)) throw RangeError(name + ".RemoveAt: index must be an integer");
+        if (i < 0 || i >= values.length) return false;
+        values.splice(i, 1);
+        return true;
+      },
+      Get: i => values[index(i, values.length, name + ".Get")],
+      Size: () => values.length,
+      IsEmpty: () => values.length === 0,
+      GetCapacity: () => capacity,
+      Clear() { values.length = 0; },
+      ToArray: () => values.slice(),
+      *[Symbol.iterator]() { for (let i = 0; i < values.length; i++) yield values[i]; }
+    });
+  }
+
+  const SortedArray = compare => sortedArray(compare, false);
+  const SortedUniqueArray = compare => sortedArray(compare, true);
+
+  function Span(source, begin = 0, end) {
+    if (!Array.isArray(source) && !isTyped(source)) throw TypeError("Span needs an array or typed array");
+    if (end === undefined) end = source.length;
+    if (!Number.isInteger(begin) || !Number.isInteger(end) || begin < 0 || end < begin || end > source.length) {
+      throw RangeError("Span bounds out of range");
+    }
+    const size = end - begin;
+    const at = (i, what) => {
+      index(i, size, what);
+      if (begin + i >= source.length) throw RangeError(what + ": backing storage shrank below the span");
+      return begin + i;
+    };
+    return Object.freeze({
+      Size: () => size,
+      IsEmpty: () => size === 0,
+      Get: i => source[at(i, "Span.Get")],
+      Set(i, value) { source[at(i, "Span.Set")] = value; },
+      Front: () => source[at(0, "Span.Front")],
+      Back: () => source[at(size - 1, "Span.Back")],
+      Subspan(offset, length) {
+        if (!Number.isInteger(offset) || offset < 0 || offset > size) throw RangeError("Span.Subspan offset out of range");
+        if (length === undefined) length = size - offset;
+        if (!Number.isInteger(length) || length < 0 || offset + length > size) {
+          throw RangeError("Span.Subspan length out of range");
+        }
+        return Span(source, begin + offset, begin + offset + length);
+      },
+      ToArray() {
+        const out = [];
+        for (let i = 0; i < size; i++) out.push(source[at(i, "Span.ToArray")]);
+        return out;
+      },
+      *[Symbol.iterator]() { for (let i = 0; i < size; i++) yield source[at(i, "Span iteration")]; }
+    });
+  }
+
+  // ---- Maps ----
+  function normalizeU64(key, what) {
+    let text;
+    if (typeof key === "bigint") text = key.toString();
+    else if (typeof key === "number" && Number.isSafeInteger(key) && key >= 0) text = String(key);
+    else if (typeof key === "string") text = key;
+    if (text === undefined || !/^(0|[1-9][0-9]{0,19})$/.test(text) || (text.length === 20 && text > U64_MAX)) {
+      throw TypeError("Invalid " + what + ": canonical decimal 0.." + U64_MAX + " expected");
+    }
+    return text;
+  }
+
+  const keyKinds = Object.freeze({
+    string(key) {
+      if (typeof key !== "string" || key.length > 4096) throw TypeError("Invalid string key");
+      return key;
+    },
+    number(key) {
+      if (typeof key !== "number" || !Number.isFinite(key)) throw TypeError("Invalid number key: finite number expected");
+      return key === 0 ? 0 : key;
+    },
+    u64: key => normalizeU64(key, "u64 key"),
+    cname(key) {
+      // Names only: hashing would need mp.game.hashes / mp.hashes, which this pure module does not call.
+      if (typeof key !== "string" || !/^[^\u0000-\u001f]{1,512}$/.test(key)) throw TypeError("Invalid cname key");
+      return key;
+    }
+  });
+
+  function HashMap(options) {
+    const kind = options?.key === undefined ? "string" : options.key;
+    const normalize = Object.prototype.hasOwnProperty.call(keyKinds, kind) ? keyKinds[kind] : null;
+    if (!normalize) throw TypeError("HashMap key must be 'string', 'u64', 'number' or 'cname'");
+    const entries = new Map();
+    let capacity = 0;
+    function reserve(n) {
+      count(n, MAX_ELEMENTS, "HashMap capacity");
+      if (n > capacity) capacity = n;
+    }
+    function emplace(key, value, assign) {
+      const k = normalize(key);
+      if (entries.has(k)) {
+        if (assign) entries.set(k, value);
+        return false;
+      }
+      count(entries.size + 1, MAX_ELEMENTS, "HashMap size");
+      // Exact HashMap::Emplace growth: max(4, size + size / 2) when size + 1 exceeds capacity.
+      if (entries.size + 1 > capacity) reserve(Math.max(4, entries.size + Math.floor(entries.size / 2)));
+      entries.set(k, value);
+      return true;
+    }
+    return Object.freeze({
+      Insert: (key, value) => emplace(key, value, false),
+      Emplace: (key, ...args) => emplace(key, args[0], false),
+      InsertOrAssign: (key, value) => emplace(key, value, true),
+      Get: key => entries.get(normalize(key)),
+      Has: key => entries.has(normalize(key)),
+      Contains: key => entries.has(normalize(key)),
+      Remove: key => entries.delete(normalize(key)),
+      ForEach(fn) {
+        syncFn(fn, "HashMap.ForEach callback");
+        for (const [key, value] of Array.from(entries)) fn(key, value);
+      },
+      Keys: () => Array.from(entries.keys()),
+      Size: () => entries.size,
+      GetSize: () => entries.size,
+      IsEmpty: () => entries.size === 0,
+      GetCapacity: () => capacity,
+      Reserve(n) { reserve(n); },
+      GetKeyType: () => kind,
+      Clear() { entries.clear(); }
+    });
+  }
+
+  function SortedMap(compare) {
+    const cmp = comparator(compare, "SortedMap"), keys = [], values = [];
+    let capacity = 0;
+    function locate(key) {
+      cmp(key, key);
+      const i = lowerBound(keys, key, cmp);
+      return {i, found: i < keys.length && cmp(keys[i], key) === 0};
+    }
+    function emplace(key, value, assign) {
+      const {i, found} = locate(key);
+      if (found) {
+        if (assign) values[i] = value;
+        return false;
+      }
+      count(keys.length + 1, MAX_ELEMENTS, "SortedMap size");
+      if (keys.length + 1 > capacity) capacity = growth(capacity, keys.length + 1);
+      keys.splice(i, 0, key);
+      values.splice(i, 0, value);
+      return true;
+    }
+    function removeAt(i) {
+      if (!Number.isInteger(i)) throw RangeError("SortedMap.RemoveAt: index must be an integer");
+      if (i < 0 || i >= keys.length) return false;
+      keys.splice(i, 1);
+      values.splice(i, 1);
+      return true;
+    }
+    return Object.freeze({
+      Insert: (key, value) => emplace(key, value, false),
+      Emplace: (key, ...args) => emplace(key, args[0], false),
+      InsertOrAssign: (key, value) => emplace(key, value, true),
+      Get(key) {
+        const {i, found} = locate(key);
+        return found ? values[i] : undefined;
+      },
+      Has: key => locate(key).found,
+      Contains: key => locate(key).found,
+      Remove(key) {
+        const {i, found} = locate(key);
+        return found ? removeAt(i) : false;
+      },
+      RemoveAt: removeAt,
+      ForEach(fn) {
+        syncFn(fn, "SortedMap.ForEach callback");
+        const k = keys.slice(), v = values.slice();
+        for (let i = 0; i < k.length; i++) fn(k[i], v[i]);
+      },
+      Keys: () => keys.slice(),
+      Values: () => values.slice(),
+      Size: () => keys.length,
+      GetSize: () => keys.length,
+      IsEmpty: () => keys.length === 0,
+      GetCapacity: () => capacity,
+      Reserve(n) {
+        count(n, MAX_ELEMENTS, "SortedMap capacity");
+        if (capacity < n) capacity = growth(capacity, n);
+      },
+      Clear() { keys.length = 0; values.length = 0; }
+    });
+  }
+
+  // ---- Strings ----
+  const strings = new WeakMap();
+
+  function textOf(value, what) {
+    if (typeof value === "string") return value;
+    if (strings.has(value)) return strings.get(value);
+    throw TypeError(what + " expects a string, CString or StringView");
+  }
+
+  function stringApi(kind, str) {
+    if (str === undefined) str = "";
+    const text = textOf(str, kind);
+    const length = utf8Length(text);
+    if (length > MAX_BYTES) throw RangeError(kind + " exceeds 16 MiB");
+    const api = {
+      Length: () => length,
+      IsEmpty: () => length === 0,
+      Equals: other => textOf(other, kind + ".Equals") === text,
+      Compare: other => utf8Compare(text, textOf(other, kind + ".Compare")),
+      ToString: () => text,
+      toString: () => text,
+      ToBytes: () => utf8Encode(text)
+    };
+    if (kind === "CString") api.c_str = () => text;
+    else api.Data = () => text;
+    Object.freeze(api);
+    strings.set(api, text);
+    return api;
+  }
+
+  const CString = str => stringApi("CString", str);
+  const StringView = str => stringApi("StringView", str);
+
+  // ---- Buffers ----
+  const storages = new WeakMap(); // buffer API -> {bytes}
+
+  function bytesFrom(source, what) {
+    let bytes;
+    if (isU8(source)) bytes = Uint8Array.from(source);
+    else if (tag(source) === "[object ArrayBuffer]") bytes = new Uint8Array(source.slice(0));
+    else if (Array.isArray(source)) {
+      count(source.length, MAX_BYTES, what + " size");
+      for (const b of source) if (!Number.isInteger(b) || b < 0 || b > 255) throw TypeError(what + " bytes must be 0..255");
+      bytes = Uint8Array.from(source);
+    } else if (storages.has(source)) bytes = storages.get(source).bytes.slice();
+    else throw TypeError(what + " expects bytes (Uint8Array, ArrayBuffer or byte array)");
+    count(bytes.length, MAX_BYTES, what + " size");
+    return bytes;
+  }
+
+  function byteAccess(storage, name) {
+    return {
+      Size: () => storage.bytes.length,
+      GetSize: () => storage.bytes.length,
+      IsEmpty: () => storage.bytes.length === 0,
+      Get: i => storage.bytes[index(i, storage.bytes.length, name + ".Get")],
+      ToBytes: () => storage.bytes.slice()
+    };
+  }
+
+  function RawBuffer(sizeOrBytes, alignment = 8) {
+    if (!Number.isInteger(alignment) || alignment < 1 || alignment > 4096 || (alignment & (alignment - 1))) {
+      throw RangeError("RawBuffer alignment must be a power of two up to 4096");
+    }
+    const storage = {bytes: typeof sizeOrBytes === "number" || sizeOrBytes === undefined
+      ? new Uint8Array(count(sizeOrBytes === undefined ? 0 : sizeOrBytes, MAX_BYTES, "RawBuffer size"))
+      : bytesFrom(sizeOrBytes, "RawBuffer")};
+    const api = Object.freeze({
+      ...byteAccess(storage, "RawBuffer"),
+      IsValid: () => storage.bytes.length > 0,
+      GetAlignment: () => alignment,
+      Set(i, value) {
+        if (!Number.isInteger(value) || value < 0 || value > 255) throw TypeError("RawBuffer.Set byte must be 0..255");
+        storage.bytes[index(i, storage.bytes.length, "RawBuffer.Set")] = value;
+      },
+      Resize(n) {
+        const next = new Uint8Array(count(n, MAX_BYTES, "RawBuffer.Resize"));
+        next.set(storage.bytes.subarray(0, Math.min(n, storage.bytes.length)));
+        storage.bytes = next;
+      },
+      Clear() { storage.bytes = new Uint8Array(0); },
+      Swap(other) {
+        const o = storages.get(other);
+        if (!o || o.kind !== "RawBuffer") throw TypeError("RawBuffer.Swap expects a RawBuffer");
+        [storage.bytes, o.bytes] = [o.bytes, storage.bytes];
+      }
+    });
+    storage.kind = "RawBuffer";
+    storages.set(api, storage);
+    return api;
+  }
+
+  function DataBuffer(bytes) {
+    const storage = {bytes: bytesFrom(bytes === undefined ? [] : bytes, "DataBuffer"), kind: "DataBuffer"};
+    const api = Object.freeze({
+      ...byteAccess(storage, "DataBuffer"),
+      Front: () => storage.bytes[index(0, storage.bytes.length, "DataBuffer.Front")],
+      Back: () => storage.bytes[index(storage.bytes.length - 1, storage.bytes.length, "DataBuffer.Back")]
+    });
+    storages.set(api, storage);
+    return api;
+  }
+
+  function SharedDataBuffer(bytesOrShared) {
+    const existing = storages.get(bytesOrShared);
+    const storage = existing && existing.kind === "SharedDataBuffer" ? existing
+      : {bytes: bytesFrom(bytesOrShared === undefined ? [] : bytesOrShared, "SharedDataBuffer"), kind: "SharedDataBuffer"};
+    const api = Object.freeze({
+      ...byteAccess(storage, "SharedDataBuffer"),
+      Set(i, value) {
+        if (!Number.isInteger(value) || value < 0 || value > 255) throw TypeError("SharedDataBuffer.Set byte must be 0..255");
+        storage.bytes[index(i, storage.bytes.length, "SharedDataBuffer.Set")] = value;
+      },
+      Share: () => SharedDataBuffer(api),
+      SharesWith: other => storages.get(other) === storage
+    });
+    storages.set(api, storage);
+    return api;
+  }
+
+  function DeferredDataBuffer(path) {
+    if (typeof path !== "string" || !/^[^\u0000-\u001f]{1,1024}$/.test(path)) throw TypeError("Invalid DeferredDataBuffer path");
+    const unavailable = () => { throw Error(DEFERRED_MSG); };
+    return Object.freeze({
+      GetPath: () => path,
+      GetState: () => "Unloaded",
+      IsLoaded: () => false,
+      Load: unavailable,
+      LoadAsync: unavailable,
+      LoadCopyAsync: unavailable
+    });
+  }
+
+  const scalarTypes = Object.freeze({
+    U8: [1, "Uint8", 0, 255], I8: [1, "Int8", -128, 127],
+    U16: [2, "Uint16", 0, 65535], I16: [2, "Int16", -32768, 32767],
+    U32: [4, "Uint32", 0, 4294967295], I32: [4, "Int32", -2147483648, 2147483647],
+    F32: [4, "Float32"], F64: [8, "Float64"], U64: [8, "BigUint64"], I64: [8, "BigInt64"]
+  });
+
+  function encode64(type, value) {
+    if (!hasBigInt) throw Error(type + " unavailable: BigInt missing");
+    if (type === "U64") return BigInt(normalizeU64(value, "u64 value for WriteU64"));
+    const text = typeof value === "bigint" ? value.toString()
+      : typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+    if (typeof text !== "string" || !/^-?(0|[1-9][0-9]{0,18})$/.test(text) || text === "-0") {
+      throw TypeError("Invalid I64 value: canonical decimal expected");
+    }
+    const big = BigInt(text);
+    if (big !== BigInt.asIntN(64, big)) throw TypeError("Invalid I64 value: out of range");
+    return big;
+  }
+
+  const views = new WeakMap(); // BufferView API -> accessor
+
+  function BufferView(buffer, offset = 0, length) {
+    let storage = storages.get(buffer);
+    if (!storage) {
+      if (isU8(buffer)) storage = {bytes: buffer};
+      else if (tag(buffer) === "[object ArrayBuffer]") storage = {bytes: new Uint8Array(buffer)};
+      else throw TypeError("BufferView expects a buffer, Uint8Array or ArrayBuffer");
+    }
+    const total = storage.bytes.length;
+    if (!Number.isInteger(offset) || offset < 0 || offset > total) throw RangeError("BufferView offset out of range");
+    if (length === undefined) length = total - offset;
+    if (!Number.isInteger(length) || length < 0 || offset + length > total) throw RangeError("BufferView length out of range");
+    function data(at, size, what) {
+      const bytes = storage.bytes;
+      if (offset + length > bytes.length) throw RangeError("BufferView backing buffer shrank");
+      if (!Number.isInteger(at) || at < 0 || at + size > length) {
+        throw RangeError("BufferView." + what + ": offset " + String(at) + " out of range (size " + length + ")");
+      }
+      return new DataView(bytes.buffer, bytes.byteOffset + offset + at, size);
+    }
+    function read(type, at) {
+      const [size, kind] = scalarTypes[type];
+      if (size === 8 && kind.startsWith("Big")) {
+        if (!hasBigInt) throw Error(type + " unavailable: BigInt missing");
+        return data(at, size, "Read" + type)["get" + kind](0, true).toString();
+      }
+      return data(at, size, "Read" + type)["get" + kind](0, true);
+    }
+    function write(type, at, value) {
+      const [size, kind, min, max] = scalarTypes[type];
+      let encoded = value;
+      if (kind.startsWith("Big")) encoded = encode64(type, value);
+      else if (min !== undefined) {
+        if (!Number.isInteger(value) || value < min || value > max) throw TypeError("Write" + type + ": value outside " + min + ".." + max);
+      } else if (typeof value !== "number") throw TypeError("Write" + type + ": number expected");
+      data(at, size, "Write" + type)["set" + kind](0, encoded, true);
+    }
+    const api = {
+      Size: () => length,
+      IsEmpty: () => length === 0,
+      GetOffset: () => offset,
+      ToBytes: () => {
+        data(0, length, "ToBytes");
+        return storage.bytes.slice(offset, offset + length);
+      },
+      Iterator: start => BufferIterator(api, start)
+    };
+    for (const type of Object.keys(scalarTypes)) {
+      api["Read" + type] = at => read(type, at);
+      api["Write" + type] = (at, value) => { write(type, at, value); };
+    }
+    Object.freeze(api);
+    views.set(api, {read, write, size: () => length});
+    return api;
+  }
+
+  function BufferIterator(source, start = 0) {
+    const view = views.has(source) ? source : BufferView(source);
+    const access = views.get(view);
+    let position = 0;
+    const seek = at => {
+      if (!Number.isInteger(at) || at < 0 || at > access.size()) throw RangeError("BufferIterator.Seek out of range");
+      position = at;
+    };
+    seek(start);
+    const api = {
+      Position: () => position,
+      Seek(at) { seek(at); },
+      Remaining: () => access.size() - position,
+      GetView: () => view
+    };
+    for (const [type, [size]] of Object.entries(scalarTypes)) {
+      api["Read" + type] = () => {
+        const value = access.read(type, position);
+        position += size;
+        return value;
+      };
+      api["Write" + type] = value => {
+        access.write(type, position, value);
+        position += size;
+      };
+    }
+    return Object.freeze(api);
+  }
+
+  // ---- Callback ----
+  function Callback(fn) {
+    let target = fn === undefined || fn === null ? null : syncFn(fn, "Callback");
+    return Object.freeze({
+      IsBound: () => target !== null,
+      Bind(next) { target = syncFn(next, "Callback.Bind"); },
+      Reset() { target = null; },
+      Invoke(...args) {
+        if (!target) throw Error("Callback is not bound");
+        return target(...args);
+      }
+    });
+  }
+
+  // ---- Locks: single-threaded JS cannot block, so misuse is reported instead of spinning forever ----
+  const locks = new WeakSet();
+  const HELD = "Lock already held: single-threaded JS cannot block";
+
+  function SpinLock() {
+    let held = false;
+    const api = Object.freeze({
+      Lock() { if (held) throw Error(HELD); held = true; },
+      TryLock() { if (held) return false; held = true; return true; },
+      Unlock() { if (!held) throw Error("SpinLock is not locked"); held = false; },
+      IsLocked: () => held
+    });
+    locks.add(api);
+    return api;
+  }
+
+  // Upstream Mutex is a Windows CRITICAL_SECTION, which the owning thread may re-enter. All JS code runs on
+  // one thread, so Lock nests with a recursion count exactly like same-thread EnterCriticalSection.
+  function Mutex() {
+    let depth = 0;
+    const api = Object.freeze({
+      Lock() {
+        if (depth >= MAX_ELEMENTS) throw RangeError("Mutex recursion limit reached");
+        depth++;
+      },
+      TryLock() { api.Lock(); return true; },
+      Unlock() { if (!depth) throw Error("Mutex is not locked"); depth--; },
+      IsLocked: () => depth > 0,
+      GetRecursionCount: () => depth
+    });
+    locks.add(api);
+    return api;
+  }
+
+  function SharedSpinLock() {
+    let state = 0; // -1 exclusive, 0 free, n readers
+    const api = Object.freeze({
+      TryLock() { if (state !== 0) return false; state = -1; return true; },
+      Lock() { if (!api.TryLock()) throw Error(HELD); },
+      Unlock() { if (state !== -1) throw Error("SharedSpinLock is not exclusively locked"); state = 0; },
+      TryLockShared() {
+        if (state === -1 || state >= MAX_READERS) return false;
+        state++;
+        return true;
+      },
+      LockShared() {
+        if (state === -1) throw Error(HELD);
+        if (!api.TryLockShared()) throw RangeError("SharedSpinLock reader limit (127) reached");
+      },
+      UnlockShared() { if (state <= 0) throw Error("SharedSpinLock has no shared owners"); state--; },
+      IsLocked: () => state === -1,
+      GetReaderCount: () => state > 0 ? state : 0
+    });
+    locks.add(api);
+    return api;
+  }
+
+  function ScopedLock(lock, fn) {
+    if (!locks.has(lock)) throw TypeError("ScopedLock expects a SpinLock, SharedSpinLock or Mutex");
+    syncFn(fn, "ScopedLock body");
+    lock.Lock();
+    try { return fn(); } finally { lock.Unlock(); }
+  }
+
+  function ScopedSharedLock(lock, fn) {
+    if (!locks.has(lock) || typeof lock.LockShared !== "function") throw TypeError("ScopedSharedLock expects a SharedSpinLock");
+    syncFn(fn, "ScopedSharedLock body");
+    lock.LockShared();
+    try { return fn(); } finally { lock.UnlockShared(); }
+  }
+
+  // ---- Handles and smart pointers (GC owns memory; counts are bookkeeping) ----
+  const handles = new WeakMap(), weakHandles = new WeakMap(), sharedPtrs = new WeakMap(), uniquePtrs = new WeakMap();
+
+  function target(obj, what) {
+    if (obj === undefined || obj === null) return null;
+    if (typeof obj !== "object" && typeof obj !== "function") throw TypeError(what + " target must be an object or null");
+    return obj;
+  }
+
+  function Handle(obj) {
+    const state = {obj: target(obj, "Handle")};
+    const api = Object.freeze({
+      Get: () => state.obj,
+      GetPtr: () => state.obj,
+      IsValid: () => state.obj !== null,
+      Reset(next) { state.obj = target(next, "Handle.Reset"); },
+      Swap(other) {
+        const o = handles.get(other);
+        if (!o) throw TypeError("Handle.Swap expects a Handle");
+        [state.obj, o.obj] = [o.obj, state.obj];
+      },
+      Equals: other => handles.has(other) && handles.get(other).obj === state.obj,
+      Cast(test) {
+        if (state.obj === null) return Handle(null);
+        let match;
+        if (typeof test === "string") {
+          // Duck-typed on the caller's object (RTTI-style GetType().GetName()); no host API is called here.
+          const name = state.obj.GetType?.()?.GetName?.();
+          match = name !== undefined && name !== null && String(name) === test;
+        } else {
+          match = syncFn(test, "Handle.Cast predicate")(state.obj);
+          if (typeof match !== "boolean") throw TypeError("Handle.Cast predicate must return a boolean");
+        }
+        return Handle(match ? state.obj : null);
+      }
+    });
+    handles.set(api, state);
+    return api;
+  }
+
+  function MakeHandle(obj) {
+    if (target(obj, "MakeHandle") === null) throw TypeError("MakeHandle needs an object");
+    return Handle(obj);
+  }
+
+  function WeakHandle(source) {
+    if (typeof WeakRef !== "function") throw Error("WeakHandle unavailable: WeakRef missing");
+    const obj = handles.has(source) ? handles.get(source).obj : target(source, "WeakHandle");
+    const state = {ref: obj === null ? null : new WeakRef(obj)};
+    const api = Object.freeze({
+      Lock: () => Handle(state.ref ? state.ref.deref() ?? null : null),
+      Expired: () => !state.ref || state.ref.deref() === undefined,
+      Reset() { state.ref = null; },
+      Swap(other) {
+        const o = weakHandles.get(other);
+        if (!o) throw TypeError("WeakHandle.Swap expects a WeakHandle");
+        [state.ref, o.ref] = [o.ref, state.ref];
+      }
+    });
+    weakHandles.set(api, state);
+    return api;
+  }
+
+  function sharedWrapper(control) {
+    const state = {ctl: control};
+    const release = () => {
+      if (state.ctl && --state.ctl.count === 0) state.ctl.obj = null;
+      state.ctl = null;
+    };
+    const api = Object.freeze({
+      Get: () => state.ctl ? state.ctl.obj : null,
+      GetPtr: () => state.ctl ? state.ctl.obj : null,
+      IsValid: () => state.ctl !== null,
+      GetUseCount: () => state.ctl ? state.ctl.count : 0,
+      Share() {
+        if (!state.ctl) return sharedWrapper(null);
+        if (state.ctl.count >= MAX_ELEMENTS) throw RangeError("SharedPtr use count limit reached");
+        state.ctl.count++;
+        return sharedWrapper(state.ctl);
+      },
+      Reset(next) {
+        const obj = target(next, "SharedPtr.Reset");
+        release();
+        if (obj !== null) state.ctl = {obj, count: 1};
+      },
+      Swap(other) {
+        const o = sharedPtrs.get(other);
+        if (!o) throw TypeError("SharedPtr.Swap expects a SharedPtr");
+        [state.ctl, o.ctl] = [o.ctl, state.ctl];
+      },
+      Deref() {
+        if (!state.ctl) throw Error("SharedPtr is empty");
+        return state.ctl.obj;
+      }
+    });
+    sharedPtrs.set(api, state);
+    return api;
+  }
+
+  function SharedPtr(obj) {
+    const t = target(obj, "SharedPtr");
+    return sharedWrapper(t === null ? null : {obj: t, count: 1});
+  }
+
+  function UniquePtr(obj) {
+    const state = {obj: target(obj, "UniquePtr")};
+    const api = Object.freeze({
+      Get: () => state.obj,
+      GetPtr: () => state.obj,
+      IsValid: () => state.obj !== null,
+      Release() {
+        const released = state.obj;
+        state.obj = null;
+        return released;
+      },
+      Reset(next) { state.obj = target(next, "UniquePtr.Reset"); },
+      Move: () => UniquePtr(api.Release()),
+      Swap(other) {
+        const o = uniquePtrs.get(other);
+        if (!o) throw TypeError("UniquePtr.Swap expects a UniquePtr");
+        [state.obj, o.obj] = [o.obj, state.obj];
+      },
+      Deref() {
+        if (state.obj === null) throw Error("UniquePtr is empty");
+        return state.obj;
+      }
+    });
+    uniquePtrs.set(api, state);
+    return api;
+  }
+
+  // ---- Jobs: dependency ordering is exact, execution is sequential on an injected scheduler ----
+  // The dependency graph is a DAG (Join refuses cycles). State is evaluated iteratively with a per-call memo,
+  // so shared subgraphs cost O(nodes + edges) and deep chains cannot overflow the stack. Terminal results are
+  // cached on the record: "failed" is monotonic (own states never revert and joins only grow) and is kept for
+  // good; "done" is kept until the next Join anywhere (linkEpoch), the only operation that can add a pending edge.
+  const MAX_DEPTH = 100000;
+  const jobHandles = new WeakMap(), groups = new WeakMap(), families = new WeakMap();
+  const paramSets = new WeakSet(), queues = new WeakSet(), liveQueues = new Set();
+  let linkEpoch = 0;
+
+  function JobParamSet(options) {
+    const priority = options?.priority === undefined ? 0 : options.priority;
+    if (!Number.isInteger(priority) || priority < 0 || priority > 255) throw RangeError("JobParamSet priority must be 0..255");
+    const params = Object.freeze({priority});
+    paramSets.add(params);
+    return params;
+  }
+
+  function paramsOf(params) {
+    if (!paramSets.has(params)) throw TypeError("Expected a JobParamSet");
+    return params;
+  }
+
+  function JobFamily(name = "") {
+    if (typeof name !== "string" || name.length > 256) throw TypeError("JobFamily name must be a string up to 256 chars");
+    // Upstream hashes a C string, which would stop at the first NUL; such names cannot round-trip, so refuse them.
+    if (name.includes("\u0000")) throw TypeError("JobFamily name must not contain U+0000");
+    const record = {count: 0};
+    const hash = fnv1a32(name);
+    const api = Object.freeze({
+      GetName: () => name,
+      GetHash: () => hash,
+      GetDispatchCount: () => record.count
+    });
+    families.set(api, record);
+    return api;
+  }
+
+  function JobGroup(params) {
+    const record = {params: params === undefined ? JobParamSet() : paramsOf(params), queues: new Set()};
+    const api = Object.freeze({
+      GetParams: () => record.params,
+      GetQueueCount: () => record.queues.size,
+      Capture() {
+        const joint = handleRecord("done");
+        for (const queue of record.queues) for (const job of queue.outstanding()) link(joint, job);
+        return wrapHandle(joint);
+      }
+    });
+    groups.set(api, record);
+    return api;
+  }
+
+  const handleRecord = own => ({own, joins: [], joinSet: new Set(), job: null, error: undefined,
+    depth: 0, linked: false, cached: null, cachedEpoch: -1});
+
+  // Adds an edge record -> child (deduplicated). Depth is tracked at link time as a guard against runaway graphs.
+  function link(record, child) {
+    if (record.joinSet.has(child)) return;
+    const depth = Math.max(record.depth, child.depth + 1);
+    if (depth > MAX_DEPTH) throw RangeError("Job dependency graph deeper than " + MAX_DEPTH + " levels");
+    record.joinSet.add(child);
+    record.joins.push(child);
+    record.depth = depth;
+    child.linked = true;
+    linkEpoch++;
+  }
+
+  function cachedState(record) {
+    if (record.own === "failed" || record.own === "cancelled") return record.own;
+    if (record.cached === "failed") return "failed";
+    if (record.cached === "done" && record.cachedEpoch === linkEpoch) return "done";
+    return null;
+  }
+
+  function stateOf(root, memo) {
+    const quick = cachedState(root);
+    if (quick) return quick;
+    if (memo === undefined) memo = new Map();
+    if (memo.has(root)) return memo.get(root);
+    const stack = [root], expanded = new Set();
+    while (stack.length) {
+      const record = stack[stack.length - 1];
+      if (memo.has(record)) { stack.pop(); continue; }
+      const known = cachedState(record);
+      if (known) { memo.set(record, known); stack.pop(); continue; }
+      if (!expanded.has(record)) {
+        expanded.add(record);
+        for (const joined of record.joins) if (!memo.has(joined)) stack.push(joined);
+        continue;
+      }
+      stack.pop();
+      let pending = record.own === "pending", cancelled = false, failed = false;
+      for (const joined of record.joins) {
+        const state = memo.get(joined);
+        if (state === "failed") { failed = true; break; }
+        if (state === "cancelled") cancelled = true;
+        else if (state !== "done") pending = true;
+      }
+      const state = failed ? "failed" : cancelled ? "cancelled" : pending ? "pending" : "done";
+      if (state === "failed" || state === "done") { record.cached = state; record.cachedEpoch = linkEpoch; }
+      memo.set(record, state);
+    }
+    return memo.get(root);
+  }
+
+  function errorOf(record) {
+    const memo = new Map();
+    for (let current = record; current;) {
+      if (current.error !== undefined) return current.error;
+      let next = null;
+      for (const joined of current.joins) {
+        const state = stateOf(joined, memo);
+        if (state === "failed" || state === "cancelled") { next = joined; break; }
+      }
+      current = next;
+    }
+    return undefined;
+  }
+
+  // A record nobody links to cannot be reached from anything, so a fresh handle never needs the graph walk.
+  function reaches(from, goal) {
+    if (!goal.linked) return false;
+    const seen = new Set(), stack = [from];
+    while (stack.length) {
+      const record = stack.pop();
+      if (record === goal) return true;
+      if (seen.has(record)) continue;
+      seen.add(record);
+      for (const joined of record.joins) stack.push(joined);
+      if (record.job) for (const dep of record.job.deps) stack.push(dep);
+    }
+    return false;
+  }
+
+  function recordOf(handle, what) {
+    const record = jobHandles.get(handle);
+    if (!record) throw TypeError(what + " expects a JobHandle");
+    return record;
+  }
+
+  function wrapHandle(record) {
+    const api = Object.freeze({
+      GetState: () => stateOf(record),
+      IsDone: () => stateOf(record) === "done",
+      IsFailed: () => stateOf(record) === "failed",
+      IsCancelled: () => stateOf(record) === "cancelled",
+      IsPending: () => stateOf(record) === "pending",
+      GetError: () => errorOf(record),
+      Join(other) {
+        const o = recordOf(other, "JobHandle.Join");
+        if (record.joinSet.has(o)) return;
+        if (o === record || reaches(o, record)) throw Error("JobHandle.Join would create a dependency cycle");
+        if (record.joins.length >= MAX_DEPS) throw RangeError("JobHandle join limit reached");
+        link(record, o);
+      }
+    });
+    jobHandles.set(api, record);
+    return api;
+  }
+
+  // A standalone joint handle, like a default-constructed RED4ext::JobHandle.
+  const JobHandle = () => wrapHandle(handleRecord("done"));
+
+  // Batch split: an explicit batchSize gives [k*b, min((k+1)*b, count)). Upstream leaves batchSize 0 to the
+  // engine dispatcher ("auto calculated if zero"), whose rule is not in the SDK; ours is ceil(count / 16).
+  function ComputeParallelBatches(jobSize, batchSize = 0) {
+    count(jobSize, MAX_ELEMENTS, "Parallel job size");
+    count(batchSize, MAX_ELEMENTS, "Parallel batch size");
+    const size = batchSize > 0 ? batchSize : Math.max(1, Math.ceil(jobSize / 16));
+    const ranges = [];
+    for (let from = 0; from < jobSize; from += size) ranges.push([from, Math.min(from + size, jobSize)]);
+    return ranges;
+  }
+
+  // Live queues are module-wide: every queue a plugin created must be Stop()ped when it unloads (core.js sdk.jobs does).
+  function createJobQueue(options) {
+    if (!options || typeof options !== "object") throw TypeError("createJobQueue needs {schedule, cancel}");
+    const schedule = syncFn(options.schedule, "JobQueue schedule"), cancel = syncFn(options.cancel, "JobQueue cancel");
+    const report = options.report === undefined ? null : syncFn(options.report, "JobQueue report");
+    const groupApi = options.group === undefined ? JobGroup(options.params) : options.group;
+    const group = groups.get(groupApi);
+    if (!group) throw TypeError("createJobQueue group must be a JobGroup");
+    const pending = [], waits = [], waitSet = new Set();
+    let outstanding = [], flushId = null, stopped = false, captured = false;
+    const internal = {outstanding: () => prune().slice()};
+
+    function prune() {
+      outstanding = outstanding.filter(record => stateOf(record) !== "done");
+      return outstanding;
+    }
+    function classify(job, memo) {
+      let blocked = false;
+      for (const dep of job.deps) {
+        const state = stateOf(dep, memo);
+        if (state === "failed" || state === "cancelled") return "doomed";
+        if (state === "pending") blocked = true;
+      }
+      return blocked ? "blocked" : "ready";
+    }
+    // Highest priority ready job first; pending keeps dispatch order, so ties stay FIFO. One memo per pass.
+    function pick() {
+      const memo = new Map();
+      let best = -1;
+      for (let i = 0; i < pending.length; i++) {
+        const kind = classify(pending[i], memo);
+        if (kind === "doomed") return i;
+        if (kind === "ready" && (best < 0 || pending[i].priority > pending[best].priority)) best = i;
+      }
+      return best;
+    }
+    function reportError(error) {
+      if (report) try { report(error); } catch (_) { /* reporting must not break the queue */ }
+    }
+    // Finished jobs may unblock jobs in other queues. Each queue's own safeKick reports its own errors, so a
+    // failure in another plugin's queue never reaches this queue's reporter.
+    function notifyOthers() {
+      for (const other of Array.from(liveQueues)) {
+        if (other !== safeKick) try { other(); } catch (_) { /* safeKick already routed it */ }
+      }
+    }
+    function runAt(i) {
+      const [job] = pending.splice(i, 1), record = job.handle;
+      if (classify(job) === "doomed") {
+        record.own = "failed";
+        record.error = Error("Dependency failed");
+      } else {
+        try {
+          const result = job.fn(groupApi);
+          if (result && typeof result.then === "function") throw Error("Job returned a Promise; jobs must be synchronous");
+          record.own = "done";
+        } catch (error) {
+          record.own = "failed";
+          record.error = error;
+          reportError(error);
+        }
+      }
+      record.job = null;
+    }
+    function drain(goal, limit) {
+      let ran = 0, reached = false;
+      for (; ran < limit; ran++) {
+        if (goal && stateOf(goal) !== "pending") { reached = true; break; }
+        const i = pick();
+        if (i < 0) break;
+        runAt(i);
+      }
+      if (ran) notifyOthers();
+      return reached;
+    }
+    function flush() {
+      flushId = null;
+      drain(null, MAX_JOBS);
+      kick();
+    }
+    function kick() {
+      if (stopped || flushId !== null || pick() < 0) return;
+      const id = schedule(flush);
+      if (id === undefined || id === null) throw Error("JobQueue schedule must return an id");
+      flushId = id;
+    }
+    function safeKick() {
+      try { kick(); } catch (error) { reportError(error); }
+    }
+    function live() {
+      if (stopped) throw Error("JobQueue stopped");
+      if (captured) throw Error("JobQueue already captured");
+    }
+    function enqueue(fn, opts, family) {
+      if (opts !== undefined && (opts === null || typeof opts !== "object")) throw TypeError("Dispatch options must be an object");
+      if (pending.length >= MAX_JOBS) throw RangeError("JobQueue pending job limit (10000) reached");
+      const dependsOn = opts?.dependsOn === undefined ? [] : opts.dependsOn;
+      if (!Array.isArray(dependsOn) || dependsOn.length > MAX_DEPS) throw TypeError("dependsOn must be an array of JobHandles");
+      const deps = waits.slice(), seen = new Set(waits);
+      let depth = 0;
+      for (const dep of waits) depth = Math.max(depth, dep.depth + 1);
+      for (const handle of dependsOn) {
+        const dep = recordOf(handle, "Dispatch dependsOn");
+        if (seen.has(dep)) continue;
+        seen.add(dep);
+        deps.push(dep);
+        depth = Math.max(depth, dep.depth + 1);
+      }
+      if (depth > MAX_DEPTH) throw RangeError("Job dependency graph deeper than " + MAX_DEPTH + " levels");
+      const params = opts?.params === undefined ? group.params : paramsOf(opts.params);
+      const record = handleRecord("pending");
+      record.depth = depth;
+      for (const dep of deps) dep.linked = true;
+      record.job = {fn, deps, priority: params.priority, handle: record};
+      if (family) family.count++;
+      pending.push(record.job);
+      if (outstanding.length >= MAX_JOBS) prune();
+      outstanding.push(record);
+      kick();
+      return wrapHandle(record);
+    }
+    function familyOf(opts) {
+      if (opts?.family === undefined) return null;
+      const family = families.get(opts.family);
+      if (!family) throw TypeError("Dispatch family must be a JobFamily");
+      return family;
+    }
+
+    const api = Object.freeze({
+      Dispatch(fn, opts) {
+        live();
+        syncFn(fn, "Job");
+        return enqueue(fn, opts, familyOf(opts));
+      },
+      DispatchParallel(opts) {
+        live();
+        if (!opts || typeof opts !== "object") throw TypeError("DispatchParallel needs options");
+        const fn = syncFn(opts.fn, "Parallel job fn");
+        const finisher = opts.finisher === undefined ? null : syncFn(opts.finisher, "Parallel job finisher");
+        const ranges = ComputeParallelBatches(opts.count, opts.batchSize === undefined ? 0 : opts.batchSize);
+        if (pending.length + ranges.length + 1 > MAX_JOBS) throw RangeError("JobQueue pending job limit (10000) reached");
+        const dependsOn = opts.dependsOn === undefined ? [] : opts.dependsOn;
+        if (!Array.isArray(dependsOn) || dependsOn.length + ranges.length > MAX_DEPS) {
+          throw TypeError("dependsOn must be an array of JobHandles");
+        }
+        dependsOn.forEach(handle => recordOf(handle, "DispatchParallel dependsOn"));
+        if (opts.params !== undefined) paramsOf(opts.params);
+        const family = familyOf(opts), base = {dependsOn, params: opts.params};
+        const batches = ranges.map(([from, to]) => enqueue(jobGroup => {
+          for (let i = from; i < to; i++) {
+            const result = fn(i, jobGroup);
+            if (result && typeof result.then === "function") throw Error("Parallel job fn returned a Promise");
+          }
+        }, base, null));
+        const after = dependsOn.concat(batches);
+        return enqueue(jobGroup => { if (finisher) finisher(opts.count, jobGroup); }, {...base, dependsOn: after}, family);
+      },
+      Wait(handle) {
+        live();
+        const record = recordOf(handle, "JobQueue.Wait");
+        if (waitSet.has(record)) return;
+        if (waits.length >= MAX_DEPS) throw RangeError("JobQueue wait limit reached");
+        waitSet.add(record);
+        waits.push(record);
+      },
+      Capture() {
+        live();
+        const joint = handleRecord("done");
+        for (const record of prune()) link(joint, record);
+        captured = true;
+        return wrapHandle(joint);
+      },
+      SyncWait(handle) {
+        const goal = recordOf(handle, "JobQueue.SyncWait");
+        drain(goal, MAX_JOBS * 10);
+        const state = stateOf(goal);
+        if (state === "pending") {
+          throw Error("SyncWait cannot complete: remaining dependencies are blocked (cycle or job owned by another queue)");
+        }
+        return state;
+      },
+      Pending: () => pending.length,
+      IsStopped: () => stopped,
+      GetGroup: () => groupApi,
+      Stop() {
+        if (stopped) return false;
+        stopped = true;
+        if (flushId !== null) {
+          const id = flushId;
+          flushId = null;
+          cancel(id);
+        }
+        for (const job of pending.splice(0)) {
+          job.handle.own = "cancelled";
+          job.handle.error = Error("JobQueue stopped");
+          job.handle.job = null;
+        }
+        liveQueues.delete(safeKick);
+        group.queues.delete(internal);
+        notifyOthers();
+        return true;
+      }
+    });
+    liveQueues.add(safeKick);
+    group.queues.add(internal);
+    queues.add(api);
+    return api;
+  }
+
+  function ParallelJobClosure(options) {
+    if (!queues.has(options?.queue)) throw TypeError("ParallelJobClosure needs a queue from createJobQueue");
+    return options.queue.DispatchParallel(options);
+  }
+
+  // ---- Streams (BaseStream: ReadWrite, Seek, GetPointerPosition, GetLength, Flush, GetFileName) ----
+  function streamCore(initial, mode, name, onFlush, onClose) {
+    let bytes = initial, length = initial.length, position = 0, closed = false;
+    const live = () => { if (closed) throw Error("Stream closed: " + name); };
+    function ensure(n) {
+      if (n > MAX_BYTES) throw RangeError("Stream exceeds 16 MiB: " + name);
+      if (n <= bytes.length) return;
+      const next = new Uint8Array(Math.min(MAX_BYTES, Math.max(n, bytes.length * 2, 64)));
+      next.set(bytes.subarray(0, length));
+      bytes = next;
+    }
+    const commit = () => { if (onFlush && mode === "write") onFlush(bytes.subarray(0, length)); };
+    return Object.freeze({
+      IsReading: () => mode === "read",
+      IsWriting: () => mode === "write",
+      ReadWrite(buffer, size) {
+        live();
+        if (!isU8(buffer)) throw TypeError("ReadWrite buffer must be a Uint8Array");
+        count(size, buffer.length, "ReadWrite length");
+        if (mode === "read") {
+          if (position + size > length) throw RangeError("ReadWrite past end of stream: " + name);
+          buffer.set(bytes.subarray(position, position + size));
+        } else {
+          ensure(position + size);
+          bytes.set(buffer.subarray(0, size), position);
+          if (position + size > length) length = position + size;
+        }
+        position += size;
+        return size;
+      },
+      Seek(offset, origin = "begin") {
+        live();
+        if (!Number.isInteger(offset)) throw TypeError("Seek offset must be an integer");
+        const base = origin === "begin" ? 0 : origin === "current" ? position : origin === "end" ? length : null;
+        if (base === null) throw TypeError("Seek origin must be 'begin', 'current' or 'end'");
+        if (base + offset < 0 || base + offset > length) return false;
+        position = base + offset;
+        return true;
+      },
+      GetPointerPosition: () => position,
+      Tell: () => position,
+      GetLength: () => length,
+      Flush() { live(); commit(); return true; },
+      GetFileName: () => name,
+      ToBytes: () => bytes.slice(0, length),
+      IsClosed: () => closed,
+      // Close always closes (and releases any writer slot); a failed final commit is still thrown to the caller.
+      Close() {
+        if (closed) return false;
+        try {
+          commit();
+        } finally {
+          closed = true;
+          if (onClose) onClose();
+        }
+        return true;
+      }
+    });
+  }
+
+  function MemoryStream(bytes, name = "memory", mode) {
+    if (typeof name !== "string" || !/^[^\u0000-\u001f]{1,256}$/.test(name)) throw TypeError("Invalid MemoryStream name");
+    const initial = bytes === undefined || bytes === null ? new Uint8Array(0) : bytesFrom(bytes, "MemoryStream");
+    if (mode === undefined) mode = bytes === undefined || bytes === null ? "write" : "read";
+    if (mode !== "read" && mode !== "write") throw TypeError("MemoryStream mode must be 'read' or 'write'");
+    return streamCore(initial, mode, name, null, null);
+  }
+
+  // Server only: fs and path are injected by server-entry.js like the channel file store (src/channel-files.js). Never bundled with require.
+  // One factory per plugin: files live in <root>/<pluginId>, with per-plugin file count, byte and writer quotas.
+  // requireLive (optional) throws once the owning plugin is unloaded or the resource stopped; it runs at Open and
+  // again right before every commit, so a factory or writer kept past unload cannot create or replace files.
+  function createFileStreamFactory(fs, path, rootDirectory, pluginId, limits, requireLive) {
+    if (!fs || !path || typeof rootDirectory !== "string" || !rootDirectory) {
+      throw TypeError("createFileStreamFactory needs fs, path and a root directory");
+    }
+    if (requireLive !== undefined && typeof requireLive !== "function") throw TypeError("requireLive must be a function");
+    const live = () => { if (requireLive) requireLive(); };
+    const devices = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i;
+    if (typeof pluginId !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(pluginId) || devices.test(pluginId)) {
+      throw TypeError("createFileStreamFactory needs a valid plugin id");
+    }
+    if (limits !== undefined && (limits === null || typeof limits !== "object")) throw TypeError("Stream limits must be an object");
+    const limit = (key, fallback, max) => {
+      const value = limits?.[key] === undefined ? fallback : limits[key];
+      if (!Number.isInteger(value) || value < 1 || value > max) throw RangeError("Stream limit " + key + " must be 1.." + max);
+      return value;
+    };
+    const maxFiles = limit("maxFiles", 256, 10000);
+    const maxTotalBytes = limit("maxTotalBytes", 4 * MAX_BYTES, 64 * MAX_BYTES);
+    const maxOpenWriters = limit("maxOpenWriters", 16, 256);
+    const base = path.resolve(rootDirectory), root = path.join(base, pluginId);
+    const namePattern = /^[a-z0-9][a-z0-9_.-]{0,63}$/i;
+    const writers = new Set();
+    const noFollow = typeof fs.constants?.O_NOFOLLOW === "number" ? fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW : null;
+
+    function lstat(file) {
+      try {
+        return fs.lstatSync(file);
+      } catch (error) {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      }
+    }
+    function realDirectory(dir) {
+      const stat = lstat(dir);
+      if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) throw Error("Stream root must be a real directory");
+    }
+    function resolveName(name) {
+      if (typeof name !== "string" || !namePattern.test(name) || name.includes("..") || name.endsWith(".") ||
+          devices.test(name)) {
+        throw Error("Invalid stream file name");
+      }
+      realDirectory(base);
+      realDirectory(root);
+      const file = path.join(root, name);
+      if (path.dirname(file) !== root) throw Error("Invalid stream file name");
+      return file;
+    }
+    // Usage of the plugin directory, leaving out the file about to be replaced. Stray temp files count too.
+    function usage(skip) {
+      let files = 0, bytes = 0;
+      for (const entry of fs.readdirSync(root)) {
+        const full = path.join(root, entry);
+        if (full === skip) continue;
+        const stat = lstat(full);
+        if (stat && stat.isFile()) { files++; bytes += stat.size; }
+      }
+      return {files, bytes};
+    }
+    function atomicWrite(file, name, contents) {
+      if (contents.length > MAX_BYTES) throw RangeError("Stream exceeds 16 MiB: " + name);
+      realDirectory(base);
+      fs.mkdirSync(root, {recursive: true, mode: 0o700});
+      realDirectory(root);
+      const existing = lstat(file);
+      if (existing && !existing.isFile()) throw Error("Stream target is not a regular file: " + name);
+      const used = usage(file);
+      if (used.files + 1 > maxFiles) throw RangeError("Stream quota exceeded: more than " + maxFiles + " files for " + pluginId);
+      if (used.bytes + contents.length > maxTotalBytes) {
+        throw RangeError("Stream quota exceeded: more than " + maxTotalBytes + " bytes for " + pluginId);
+      }
+      const temporary = file + "." + Math.random().toString(36).slice(2) + ".tmp";
+      const fd = fs.openSync(temporary, "wx", 0o600);
+      let committed = false;
+      try {
+        try {
+          fs.writeFileSync(fd, contents);
+          if (fs.fstatSync(fd).size > MAX_BYTES) throw RangeError("Stream exceeds 16 MiB: " + name);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const target = lstat(file);
+        if (target && !target.isFile()) throw Error("Stream target is not a regular file: " + name);
+        fs.renameSync(temporary, file);
+        committed = true;
+      } finally {
+        if (!committed) fs.unlinkSync(temporary);
+      }
+    }
+    // Reads through one descriptor: O_NOFOLLOW where the platform has it, and fstat on that same descriptor,
+    // so the checked file is the file that is read. The lstat pre-check gives clear errors on every platform.
+    function readFile(file, name) {
+      const stat = lstat(file);
+      if (!stat) throw Error("Stream file not found: " + name);
+      if (!stat.isFile() || stat.size > MAX_BYTES) throw Error("Invalid stream file: " + name);
+      let fd;
+      try {
+        fd = fs.openSync(file, noFollow === null ? "r" : noFollow);
+      } catch (error) {
+        if (error.code === "ELOOP") throw Error("Invalid stream file: " + name);
+        throw error;
+      }
+      try {
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.size > MAX_BYTES) throw Error("Invalid stream file: " + name);
+        const contents = new Uint8Array(opened.size);
+        let offset = 0;
+        while (offset < contents.length) {
+          const n = fs.readSync(fd, contents, offset, contents.length - offset, offset);
+          if (!n) break;
+          offset += n;
+        }
+        return contents.slice(0, offset);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    return Object.freeze({
+      GetRoot: () => root,
+      GetPluginId: () => pluginId,
+      GetLimits: () => Object.freeze({maxFiles, maxTotalBytes, maxOpenWriters}),
+      GetOpenWriterCount: () => writers.size,
+      Open(name, mode) {
+        live();
+        const file = resolveName(name);
+        if (mode === "read") return streamCore(readFile(file, name), "read", name, null, null);
+        if (mode === "write") {
+          const stat = lstat(file);
+          if (stat && !stat.isFile()) throw Error("Stream target is not a regular file: " + name);
+          if (writers.size >= maxOpenWriters) throw RangeError("Too many open stream writers (" + maxOpenWriters + ") for " + pluginId);
+          const token = {};
+          writers.add(token);
+          return streamCore(new Uint8Array(0), "write", name, contents => { live(); atomicWrite(file, name, contents); },
+            () => { writers.delete(token); });
+        }
+        throw TypeError("Stream mode must be 'read' or 'write'");
+      }
+    });
+  }
+
+  return Object.freeze({
+    capabilities: Object.freeze({
+      weakRefs: typeof WeakRef === "function",
+      bigInt: hasBigInt,
+      threads: false,
+      engineIO: false
+    }),
+    limits: Object.freeze({elements: MAX_ELEMENTS, bytes: MAX_BYTES, pendingJobs: MAX_JOBS, sharedReaders: MAX_READERS,
+      jobGraphDepth: MAX_DEPTH}),
+    DynArray, StaticArray, SortedArray, SortedUniqueArray, Span,
+    HashMap, SortedMap,
+    CString, StringView,
+    RawBuffer, DataBuffer, SharedDataBuffer, DeferredDataBuffer, BufferView, BufferIterator,
+    Callback,
+    SpinLock, SharedSpinLock, Mutex, ScopedLock, ScopedSharedLock,
+    Handle, MakeHandle, WeakHandle, SharedPtr, MakeShared: SharedPtr, UniquePtr, MakeUnique: UniquePtr,
+    createJobQueue, JobHandle, JobGroup, JobFamily, JobParamSet, ParallelJobClosure, ComputeParallelBatches,
+    MemoryStream, createFileStreamFactory
+  });
+})();
+
+// Generated by tools/gen-native-enums.cjs from RED4ext.SDK (MIT, see docs/UPSTREAM-RED4ext-LICENSE.txt). Do not edit.
+// Upstream commit: 1f1db1d73d1a809c959008273ad7738eacf9c1c5
+const RED4extMPNativeEnums = (() => {
+  const S = Object.freeze({"sdk":"RED4ext.SDK","license":"MIT","commit":"1f1db1d73d1a809c959008273ad7738eacf9c1c5","headers":1098,"generator":"tools/gen-native-enums.cjs"});
+  const D = [
+["AIArgumentType",2,0,"Bool,Int,Uint64,Enum,Float,CName,Vector,Object,TreeRef,NodeRef,GlobalNodeId,PuppetRef,Serializable,TweakDBID",0],
+["AICombatSectorType",2,0,"ToBackLeft,ToBackMid,ToBackRight,ToLeft,ToMid,ToRight,FromLeft,FromMid,FromRight,FromBackLeft,FromBackMid,FromBackRight,BeyondToLeft,BeyondToRight,BeyondFromLeft,BeyondFromRight,Unknown",0],
+["AICombatSpaceSize",2,0,"Undefined,Narrow,Medium,Huge",0],
+["AICommandContextsType",2,0,"Default,Immediate,Movement,Workspot,Aiming",0],
+["AICommandState",2,0,"NotExecuting,Enqueued,Executing,Cancelled,Interrupted,Success,Failure",0],
+["AICoverExposureMethod",2,0,"Standing_Step_Left,Standing_Step_Right,Standing_Lean_Left,Standing_Lean_Right,Crouching_Step_Left,Crouching_Step_Right,Crouching_Lean_Left,Crouching_Lean_Right,Lean_Over,Stand_Up,Standing_Blind_Left,Standing_Blind_Right,Crouching_Blind_Left,Crouching_Blind_Right,Crouching_Blind_Top,Count",0],
+["AIEExecutionOutcome",2,0,"OUTCOME_FAILURE,OUTCOME_SUCCESS,OUTCOME_IN_PROGRESS",0],
+["AIEExecutionStatus",2,0,"STATUS_INVALID,STATUS_SUCCESS,STATUS_FAILURE,STATUS_RUNNING,STATUS_ABORTED",0],
+["AIEInterruptionImportance",2,0,"Undefined,Casual,Rush,Immediate,ForcedImmediate",0],
+["AIEInterruptionOutcome",2,0,"INTERRUPTION_SUCCESS,INTERRUPTION_DELAYED,INTERRUPTION_FAILED",0],
+["AIESharedVarDefinitionType",2,0,"SVInt,SVFloat,SVBool,SVName,SVTarget,SVPosition,SVNodeInstance,SVGlobalNodeRef",0],
+["AIFiniteRoleType",2,0,"Patrol",0],
+["AIForcedBehaviourPriority",0,0,"AboveIdle,AboveCombat,AboveCriticalState,AboveDeath",0],
+["AIIWorkspotManagerSpotUsageState",0,0,"Reserved,Occupied,None",0],
+["AIParameterizationType",2,0,"BehaviorArgument,CustomValue,CharacterRecord,TweakDB,ActionRecord,Blackboard,Delegate",0],
+["AIPatrolContinuationPolicy",2,0,"FromNextControlPoint,FromClosestPoint,FromBeginning",0],
+["AIReactionCountOutcome",2,0,"Failed,Succeded,NotFound",0],
+["AISignalFlags",2,0,"Undefined,OverridesSelf,InterruptsSamePriorityTask,InterruptsForcedBehavior,AcceptsAdditives",[0,1,1,2,4]],
+["AISocketsForRig",2,0,"Undefined,ManAverage,ManBig,ManFat,WomanAverage,WomanBig,ChildMale",0],
+["AISquadType",2,0,"Community,Combat,Follower,Unknown",[0,4,2,1]],
+["AIThreatPersistenceStatus",2,0,"ThreatNotFound,Persistent,NotPersistent",0],
+["AITrackedStatusType",2,0,"Unknown,Friendly,Neutral,Hostile",0],
+["AIUninterruptibleActionType",2,0,"None,Default,EnteringCover,LeavingCover,Count",0],
+["AIactionParamsPackageTypes",2,0,"Default,Reaction,StatusEffect,Undefined",0],
+["AIbehaviorActivationStatus",0,0,"NOT_ACTIVATED,ACTIVATING,ACTIVATED,DEACTIVATING",0],
+["AIbehaviorCombatModes",0,0,"Default,LowFPS,Background",0],
+["AIbehaviorCompletionStatus",2,0,"FAILURE,SUCCESS",0],
+["AIbehaviorConditionOutcomes",2,0,"True,False,Failure",0],
+["AIbehaviorDebugNodeStatus",0,0,"Undefined,NotRunning,ForceStopped,Running,Success,Failure",0],
+["AIbehaviorEdgeConditionAction",2,0,"None,Toggle,TurnOn,TurnOff",0],
+["AIbehaviorEntityLODConditions",2,0,"Crowd,Cinematic,WorkspotStatic",0],
+["AIbehaviorMaybeNodeAction",2,0,"Succeed,Fail,RepeatChild",0],
+["AIbehaviorMovementPolicyTaskFunctions",2,0,"SetMovementType,SetTargetObject,UseFollowSlots,SetLocalTargetOffset,SetIgnoreNavigation,SetStrafingTarget",0],
+["AIbehaviorNaryExpressionOperators",2,0,"LogicalAnd,LogicalOr",0],
+["AIbehaviorParallelNodeChildState",2,0,"Inactive,Active,Completed",0],
+["AIbehaviorParallelNodeWaitFor",2,0,"LeftChild,RightChild,BothChildren,AnyChild",0],
+["AIbehaviorSignalConditionModes",2,0,"CurrentValue,StartOfFrameValue,RisingEdge,FallingEdge,AnyEdge",0],
+["AIbehaviorStateCompletionStatus",2,0,"ForwardBehaviorStatus,Failure,Success",0],
+["AIbehaviorStoryActionType",2,0,"Setup,Stop",0],
+["AIbehaviorSystemVariableExpressionTypes",2,0,"IsFPSLow",0],
+["AIbehaviorUpdateOutcome",2,0,"IN_PROGRESS,SUCCESS,FAILURE",0],
+["AIinfluenceEBumpPolicy",0,0,"Static,Lean,Move",0],
+["AdvertisementFormat",0,0,"Format_0_7x1,Format_1x1,Format_1x0_7,Format_1x1_5,Format_1x2,Format_1x3_3,Format_1_5x1,Format_2x1,Format_3_3x1,Format_3x4,Format_4x3,Format_9x16,Format_9x21,Format_16x9,Format_21x9,Format_a,Format_b,Format_c,Format_d,Format_e,Format_f,Format_i,Format_o,Format_k",0],
+["AdvertisementLoadMode",2,0,"TweakDB,Override",0],
+["ConfigGraphicsQualityLevel",2,0,"Low,Medium,High,Ultra,SteamDeck,RaytracingLow,RaytracingMedium,RaytracingUltra,RaytracingOverdrive,Cinematic,Cinematic_Raytracing,CinematicEXR,CinematicEXR_Raytracing,PlayStation4,XboxOne,PlayStation4Pro,XboxOneX,PlayStation5_Performance,PlayStation5_Quality,PlayStation5Pro_Performance,PlayStation5Pro_Quality,PlayStation5Pro_Balanced,PlayStation5_Backcompat_Performance,PlayStation5_Backcompat_Quality,XboxSeriesS_Performance,XboxSeriesS_Quality,XboxSeriesS_Backcompat,XboxSeriesX_Performance,XboxSeriesX_Quality,XboxSeriesX_Backcompat_Performance,XboxSeriesX_Backcompat_Quality,Emporium_Docked,Emporium_Handheld,GeForceNow,IconsGeneration,SafeMode,Auto,GGP_Performance,GGP_Quality",[0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,3,1]],
+["ConfigMeshQualityLevel",2,0,"Default,Console,Console_XboxSeriesS",0],
+["ConfigTextureQualityLevel",2,0,"Console,ConsoleSafe,Low,Medium,High,SafeMode,Auto",0],
+["DynamicTextureDataFormat",0,0,"R_Uint8,R_Float16,R_Float32,RG_Float16,RG_Float32,RGBA_Uint8,RGBA_Uint8_SRGB,RGBA_Float16,RGBA_Float32",0],
+["EAIAttitude",2,0,"AIA_Friendly,AIA_Neutral,AIA_Hostile",0],
+["EAnimationBufferDataAvailable",2,0,"ABDA_None,ABDA_Partial,ABDA_All",0],
+["EAreaLightShape",2,0,"ALS_Sphere,ALS_Capsule",0],
+["EAstcQuality",0,0,"ASTC_None,ASTC_Low,ASTC_High",0],
+["ECameraRenderingQuality",2,0,"Default,PreviewHigh,PreviewMedium,PreviewLow,LiveFeed",0],
+["EColorChannel",2,0,"COLCHANNEL_Red,COLCHANNEL_Green,COLCHANNEL_Blue,COLCHANNEL_Alpha",0],
+["EColorMappingFunction",0,0,"CMF_Linear,CMF_sRGB,CMF_ArriLogC",0],
+["EColorPrimary",2,0,"PRIM_REC709,PRIM_DCIP3,PRIM_BT2020",0],
+["EComparisonType",2,0,"Greater,GreaterOrEqual,Equal,NotEqual,Less,LessOrEqual",0],
+["ECookingPlatform",0,0,"PLATFORM_None,PLATFORM_PC,PLATFORM_XboxOne,PLATFORM_PS4,PLATFORM_PS5,PLATFORM_XSX,PLATFORM_WindowsServer,PLATFORM_LinuxServer,PLATFORM_GGP,PLATFORM_Emporium,PLATFORM_Mac",0],
+["ECubeSourceTextureType",2,0,"CST_CrossHorizontal,CST_CrossVertical,CST_Panorama",0],
+["ECustomCameraTarget",0,0,"ECCTV_All,ECCTV_OnlyOffscreen,ECCTV_OnlyOnscreen",0],
+["ECustomMaterialParam",2,0,"ECMP_CustomParam0,ECMP_CustomParam1,ECMP_CustomParam2,ECMP_CustomParam3,ECMP_CustomParam4,ECMP_CustomParam5,ECMP_CustomParam6",[1,1,2,4,8,16,32]],
+["EDecalRenderMode",0,0,"DRM_AllStatic,DRM_ObjectType,DRM_AllDynamic,DRM_All",0],
+["EDepthCollisionEffect",2,0,"DCE_Bounce,DCE_Glide,DCE_Kill",[1,1,2]],
+["EDynamicDecalSpawnPriority",2,0,"RDDS_Normal,RDDS_Highest",0],
+["EEasingType",2,0,"EET_In,EET_Out,EET_InOut",0],
+["EEmitterGroup",0,0,"EG_Default,EG_Group0,EG_Group1,EG_Group2,EG_Group3,EG_Group4,EG_Group5,EG_Group6,EG_Group7,EG_Group8,EG_Group9,EG_Group10,EG_Group11,EG_Group12,EG_Group13,EG_Group14,EG_Group15",0],
+["EEntityHighlightType",2,0,"EHE_None,EHE_FillAndOutline,EHE_FillOnly,EHE_OutlineOnly",0],
+["EEnvColorGroup",0,0,"ECG_Default,ECG_Sky,ECG_Group0,ECG_Group1,ECG_Group2,ECG_Group3,ECG_Group4,ECG_Group5,ECG_Group6,ECG_Group7,ECG_Group8,ECG_Group9,ECG_Group10,ECG_Group11,ECG_Group12,ECG_Group13,ECG_Group14,ECG_Group15",0],
+["EEnvManagerModifier",2,0,"EMM_None,EMM_WireframeSolid,EMM_WireframeSeethrough,EMM_Overdraw,EMM_OverdrawSeethrough,EMM_ParticleOverdraw,EMM_ParticleNumLights,EMM_DecalOverdraw,EMM_LightOverdraw,EMM_SceneReferredColor,EMM_DisplayReferredColor,EMM_GlobalIllumination,EMM_SurfaceMaterialID,EMM_SurfaceObjectID,EMM_SurfaceBaseColor,EMM_SurfaceAlbedo,EMM_SurfaceSpecularity,EMM_SurfaceMetalness,EMM_SurfaceRoughness,EMM_SurfaceEmissive,EMM_SurfaceTranslucency,EMM_SurfaceNormalsWorldSpace,EMM_SurfaceNormalsViewSpace,EMM_SurfaceHairDirection,EMM_SurfaceHairID,EMM_SurfaceLightBlockerIntensity,EMM_GBuffer0A,EMM_GBuffer1RGB,EMM_GBuffer1A,EMM_ConeAODir,EMM_ConeAOAngle,EMM_VelocityBuffer,EMM_Depth,EMM_UvDensity,EMM_ToneMappingLuminance,EMM_ToneMappingThresholds,EMM_LuminanceSpotMeter,EMM_IlluminanceMeter,EMM_DiffuseLight,EMM_SpecularLight,EMM_ClayView,EMM_PureGreyscaleView,EMM_PureWhiteView,EMM_PureReflectionView,EMM_PureGreyReflectionView,EMM_Cascades,EMM_MaskShadow,EMM_MaskSSAO,EMM_MaskTXAA,EMM_MaskDistortion,EMM_MaskInvalidation,EMM_MaskReactivityFSR2,EMM_SurfaceCacheID,EMM_SurfaceCacheResolution,EMM_LightChannels,EMM_DebugHitProxies,EMM_DebugShadowsMode,EMM_RayTracingDebug,EMM_SSRResults,EMM_SSRFade,EMM_DepthOfFieldCoC,EMM_MultilayeredMode,EMM_MultilayeredProxy,EMM_MultilayeredUniqueMasks,EMM_MultilayeredMaskWeight,EMM_LocalShadowsVariance,EMM_LocalShadowsRangesOverlapDynamicsOnly,EMM_LocalShadowsRangesOverlapStaticsOnly,EMM_LODColoring,EMM_TodvisRuntimePreview,EMM_TodvisBakePreview,EMM_RainMask,EMM_VolFogDensity,EMM_PBRValidationBaseColor,EMM_PBRValidationMetalness,EMM_GreyPlayMode,EMM_RTXDIDiffuseRaw,EMM_RTXDISpecularRaw,EMM_RTXDIDiffuseDenoised,EMM_RTXDISpecularDenoised,EMM_RTXDIBRDFFactor,EMM_IndirectDiffuseRaw,EMM_IndirectSpecularRaw,EMM_IndirectDiffuseDenoised,EMM_IndirectSpecularDenoised,EMM_DebugNRDFoo,EMM_DebugNRDBar,EMM_DebugNRDBaz",0],
+["EFeatureFlag",0,0,"FEATFLAG_Default,FEATFLAG_Shadows,FEATFLAG_HitProxies,FEATFLAG_Selection,FEATFLAG_Wireframe,FEATFLAG_VelocityBuffer,FEATFLAG_DebugDraw_BlendOff,FEATFLAG_DebugDraw_BlendOn,FEATFLAG_DynamicDecals,FEATFLAG_Highlights,FEATFLAG_Overdraw,FEATFLAG_IndirectInstancedGrass,FEATFLAG_DecalsOnStaticObjects,FEATFLAG_DecalsOnDynamicObjects,FEATFLAG_MaskParticlesInsideCar,FEATFLAG_MaskParticlesInsideInterior,FEATFLAG_MaskTXAA,FEATFLAG_DistantShadows,FEATFLAG_FloatTracks,FEATFLAG_Rain,FEATFLAG_NumLights,FEATFLAG_DepthPrepass,FEATFLAG_DecalsOnAllObjects",0],
+["EFreeVectorAxes",2,0,"FVA_One,FVA_Two,FVA_Three,FVA_Four",1],
+["EInputAction",2,0,"IACT_None,IACT_Press,IACT_Release,IACT_Axis,IACT_Click,IACT_DoubleClick,IACT_PatternActivated,IACT_PatternDeactivated,IACT_PatternHoldPassed",0],
+["EInputCustomKey",2,0,"ICK_Pad_DigitLeftRight,ICK_Pad_DigitUpDown,ICK_Count",341],
+["EInputKey",2,0,"IK_None,IK_LeftMouse,IK_RightMouse,IK_MiddleMouse,IK_Unknown04,IK_Unknown05,IK_Unknown06,IK_Unknown07,IK_Backspace,IK_Tab,IK_Unknown0A,IK_Unknown0B,IK_Unknown0C,IK_Enter,IK_Unknown0E,IK_Unknown0F,IK_Shift,IK_Ctrl,IK_Alt,IK_Pause,IK_CapsLock,IK_Unknown15,IK_Unknown16,IK_Unknown17,IK_Unknown18,IK_Unknown19,IK_Unknown1A,IK_Escape,IK_Unknown1C,IK_Unknown1D,IK_Unknown1E,IK_Unknown1F,IK_Space,IK_PageUp,IK_PageDown,IK_End,IK_Home,IK_Left,IK_Up,IK_Right,IK_Down,IK_Select,IK_Print,IK_Execute,IK_PrintScrn,IK_Insert,IK_Delete,IK_Help,IK_0,IK_1,IK_2,IK_3,IK_4,IK_5,IK_6,IK_7,IK_8,IK_9,IK_Unknown3A,IK_Unknown3B,IK_Unknown3C,IK_Unknown3D,IK_Unknown3E,IK_Unknown3F,IK_Unknown40,IK_A,IK_B,IK_C,IK_D,IK_E,IK_F,IK_G,IK_H,IK_I,IK_J,IK_K,IK_L,IK_M,IK_N,IK_O,IK_P,IK_Q,IK_R,IK_S,IK_T,IK_U,IK_V,IK_W,IK_X,IK_Y,IK_Z,IK_Unknown5B,IK_Unknown5C,IK_Unknown5D,IK_Unknown5E,IK_Unknown5F,IK_NumPad0,IK_NumPad1,IK_NumPad2,IK_NumPad3,IK_NumPad4,IK_NumPad5,IK_NumPad6,IK_NumPad7,IK_NumPad8,IK_NumPad9,IK_NumStar,IK_NumPlus,IK_Separator,IK_NumMinus,IK_NumPeriod,IK_NumSlash,IK_F1,IK_F2,IK_F3,IK_F4,IK_F5,IK_F6,IK_F7,IK_F8,IK_F9,IK_F10,IK_F11,IK_F12,IK_F13,IK_F14,IK_F15,IK_F16,IK_F17,IK_F18,IK_F19,IK_F20,IK_F21,IK_F22,IK_F23,IK_F24,IK_Pad_First,IK_Pad_B_CIRCLE,IK_Pad_X_SQUARE,IK_Pad_Y_TRIANGLE,IK_Pad_Start,IK_Pad_Back_Select,IK_Pad_DigitUp,IK_Pad_DigitDown,IK_Pad_DigitLeft,IK_Pad_DigitRight,IK_Pad_LeftThumb,IK_Pad_RightThumb,IK_Pad_LeftShoulder,IK_Pad_RightShoulder,IK_Pad_LeftTrigger,IK_Pad_RightTrigger,IK_Pad_LeftAxisX,IK_Pad_LeftAxisY,IK_Pad_RightAxisX,IK_Pad_Last,IK_NumLock,IK_ScrollLock,IK_Unknown9E,IK_Unknown9F,IK_LShift,IK_RShift,IK_LControl,IK_RControl,IK_UnknownA4,IK_UnknownA5,IK_UnknownA6,IK_UnknownA7,IK_UnknownA8,IK_UnknownA9,IK_UnknownAA,IK_UnknownAB,IK_UnknownAC,IK_UnknownAD,IK_UnknownAE,IK_UnknownAF,IK_UnknownB0,IK_UnknownB1,IK_UnknownB2,IK_UnknownB3,IK_UnknownB4,IK_UnknownB5,IK_UnknownB6,IK_UnknownB7,IK_UnknownB8,IK_Unicode,IK_Semicolon,IK_Equals,IK_Comma,IK_Minus,IK_Period,IK_Slash,IK_Tilde,IK_Mouse4,IK_Mouse5,IK_Mouse6,IK_Mouse7,IK_Mouse8,IK_UnknownC6,IK_UnknownC7,IK_Joy1,IK_Joy2,IK_Joy3,IK_Joy4,IK_Joy5,IK_Joy6,IK_Joy7,IK_Joy8,IK_Joy9,IK_Joy10,IK_Joy11,IK_Joy12,IK_Joy13,IK_Joy14,IK_Joy15,IK_Joy16,IK_UnknownD8,IK_UnknownD9,IK_UnknownDA,IK_LeftBracket,IK_Backslash,IK_RightBracket,IK_SingleQuote,IK_UnknownDF,IK_UnknownE0,IK_UnknownE1,IK_IntlBackslash,IK_MouseHover,IK_MouseX,IK_MouseY,IK_MouseZ,IK_MouseW,IK_JoyU,IK_JoyV,IK_JoySlider1,IK_JoySlider2,IK_MouseWheelUp,IK_MouseWheelDown,IK_UnknownEE,IK_UnknownEF,IK_JoyX,IK_JoyY,IK_JoyZ,IK_JoyR,IK_UnknownF4,IK_UnknownF5,IK_Attn,IK_ClearSel,IK_ExSel,IK_ErEof,IK_Play,IK_Zoom,IK_NoName,IK_UnknownFD,IK_UnknownFE,IK_PS4_OPTIONS,IK_PS4_TOUCH_PRESS,IK_Pad_Fake_LeftAxis,IK_Pad_Fake_RightAxis,IK_Pad_Fake_RelativeLeftAxis,IK_Pad_Fake_RelativeRightAxis,IK_Pad_Fake_DigitLeftRight,IK_Pad_Fake_DigitUpDown,IK_STADIA_CAPTURE,IK_SWITCH_CAPTURE,IK_CAPTURE,IK_Pattern,IK_GyroX,IK_GyroY,IK_JcmsX,IK_JcmsY,IK_Jcms_LeftClick,IK_Jcms_RightClick,IK_Jcms_RightStickAxisX,IK_Jcms_RightStickAxisY,IK_Touch_Tap,IK_Touch_Tap_Release,IK_Touch_Quick_Tap,IK_Touch_TwoFinger_Tap,IK_Touch_DoubleTap,IK_Touch_TwoFinger_DoubleTap,IK_Touch_LongPress,IK_Touch_Swipe_Up,IK_Touch_Swipe_Right,IK_Touch_Swipe_Down,IK_Touch_Swipe_Left,IK_Touch_TwoFinger_Swipe_Up,IK_Touch_TwoFinger_Swipe_Right,IK_Touch_TwoFinger_Swipe_Down,IK_Touch_TwoFinger_Swipe_Left,IK_TouchX,IK_TouchY,IK_Touch_Pan,IK_Touch_FastPanX,IK_Touch_FastPanY,IK_Touch_TwoFinger_Pan,IK_Touch_Pinch_In,IK_Touch_Pinch_Out,IK_Touch_BrainDance_Pause_Button,IK_Touch_BraindanceMoveTimeline,IK_Touch_BrainDance_Forward_Press,IK_Touch_BrainDance_Backward_Press,IK_Touch_OpenPauseMenu_Button,IK_Touch_OpenHubMenu_Button,IK_Touch_InGame_Tap,IK_Touch_InGame_Scroll,IK_Touch_Pan_Up,IK_Touch_Pan_Right,IK_Touch_Pan_Down,IK_Touch_Pan_Left,IK_Touch_FakePrimaryInteract_Button,IK_Touch_FakeSecondaryInteract_Button,IK_Touch_FakeOpenMiniMap_Button,IK_Touch_FakeOpenJournal_Button,IK_Touch_FakeOpenInventory_Button,IK_Touch_FakePhoneMenu_SwitchToMsgs_Button,IK_Touch_FakePhoneMenu_SwitchToContacts_Button,IK_Touch_FakePhoneClose_Button,IK_Touch_FakePhoneShowRead_Button,IK_Touch_PhoneInteract_Button,IK_Touch_RadioInteract_Button,IK_Touch_FakeRadioVolumeUp_Button,IK_Touch_FakeRadioVolumeDown_Button,IK_Touch_FakeRadioClose_Button,IK_Touch_FakeShardClose_Button,IK_Touch_FakeVehicleSelectorClose_Button,IK_Touch_VehicleInteract_Button,IK_Touch_FakeAccept_Button,IK_Touch_FakePhoneMenu_Button,IK_Touch_FakePhoneMenuDriving_Button,IK_Touch_FakeAutoDrive_Button,IK_Touch_FakeRadioMenu_Button,IK_Touch_FakeVehicleCustomization_Button,IK_Touch_FakeVehicleMenu_Button,IK_Last,IK_Count",[0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,6,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]],
+["ELightShadowCastingMode",2,0,"LSCM_None,LSCM_Normal,LSCM_OnlyDynamic,LSCM_OnlyStatic,LSCM_NormalAndContact,LSCM_OnlyContact",0],
+["ELightShadowSoftnessMode",2,0,"LSSM_ExtraSoft,LSSM_Soft,LSSM_Default,LSSM_Sharp,LSSM_ExtraSharp",0],
+["ELightType",2,0,"LT_Point,LT_Spot,LT_Area",0],
+["ELightUnit",2,0,"LU_Lumen,LU_Watt,LU_Lux,LU_Nit,LU_EV100",0],
+["EMaterialModifier",2,0,"EMATMOD_HitProxy,EMATMOD_WindData,EMATMOD_ParticleParams,EMATMOD_RemoteCamera,EMATMOD_Mirror,EMATMOD_CustomStructBuffer,EMATMOD_EffectParams,EMATMOD_MotionMatrix,EMATMOD_ColorAndTexture,EMATMOD_MaterialParams,EMATMOD_Eye,EMATMOD_Skin,EMATMOD_VehicleParams,EMATMOD_Dismemberment,EMATMOD_Garments,EMATMOD_ShadowsDebugParams,EMATMOD_MultilayeredDebug,EMATMOD_ParallaxParams,EMATMOD_HighlightsParams,EMATMOD_DebugColoring,EMATMOD_DrawBufferMask,EMATMOD_AutoSpawnData,EMATMOD_DestructionRegions,EMATMOD_FloatTracks,EMATMOD_AutoHideDistance,EMATMOD_Rain,EMATMOD_PlanarReflections,EMATMOD_WaterSim,EMATMOD_TransparencyClipParams,EMATMOD_FlatTireParams,EMATMOD_SecondMultilayerParams,EMATMOD_CrystalCoat,EMATMOD_MAX",0],
+["EMaterialPriority",0,0,"EMP_Normal,EMP_Front",0],
+["EMaterialShaderTarget",0,0,"MSH_Invalid,MSH_VertexShader,MSH_PixelShader,MSH_MAX",0],
+["EMaterialShadingRateMode",0,0,"MSRM_Default,MSRM_Disable,MSRM_Force2x2",0],
+["EMaterialVertexFactory",0,0,"MVF_Terrain,MVF_MeshStatic,MVF_MeshSkinned,MVF_MeshExtSkinned,MVF_GarmentMeshSkinned,MVF_GarmentMeshExtSkinned,MVF_MeshSpeedTree,MVF_ParticleBilboard,MVF_ParticleParallel,MVF_ParticleMotionBlur,MVF_ParticleSphereAligned,MVF_ParticleVerticalFixed,MVF_ParticleTrail,MVF_ParticleFacingTrail,MVF_ParticleScreen,MVF_ParticleBeam,MVF_ParticleFacingBeam,MVF_Decal,MVF_Debug,MVF_DrawBuffer,MVF_Fullscreen,MVF_MeshSkinnedVehicle,MVF_MeshStaticVehicle,MVF_MeshProcedural,MVF_MeshDestructible,MVF_MeshDestructibleSkinned,MVF_MeshSkinnedLightBlockers,MVF_MeshExtSkinnedLightBlockers,MVF_GarmentMeshSkinnedLightBlockers,MVF_GarmentMeshExtSkinnedLightBlockers,MVF_MeshSkinnedSingleBone,MVF_MeshProxy,MVF_MeshWindowProxy",1],
+["EMeasurementSystem",2,0,"Metric,Imperial",0],
+["EMeasurementUnit",2,0,"Millimeter,Centimeter,Meter,Kilometer,Inch,Feet,Yard,Mile,NauticalMile,SquareMillimeter,SquareCentimeter,SquareMeter,Hectare,SquareKilometer,SquareInch,SquareFeet,SquareYard,Acre,SquareMile,CubicCentimer,CubicDecimeter,CubicMeter,Liter,Hectoliter,CubicInch,CubicFeet,FluidOunce,Pint,Gallon,Gram,Kilogram,Tonne,Ounce,Pound,Stone,Celcius,Fahrenheit,MAX",0],
+["EMeshParticleOrientationMode",2,0,"MPOM_Normal,MPOM_MovementDirection,MPOM_NoRotation",0],
+["EMeshShadowImportanceBias",2,0,"MSIB_EvenLessImportant,MSIB_LessImportant,MSIB_Default,MSIB_MoreImportant,MSIB_EvenMoreImportant",-2],
+["EMeshStreamType",2,0,"MST_Position_3F,MST_SkinningIndices_4U8,MST_SkinningWeights_4F,MST_Color_U32,MST_TexCoord0_2F,MST_TexCoord1_2F,MST_Normal_3F,MST_Tangent_3F,MST_Binormal_3F,MST_Index_U16,MST_WindBranchData_4F,MST_BranchData_7F,MST_SkinningIndicesExt_4U8,MST_SkinningWeightsExt_4F,MST_DestructionIndices_2U16,MST_Multilayer_1F,MST_GarmentFlags_U32,MST_MorphOffset_3F,MST_VehicleDmgNormalFront_3F,MST_VehicleDmgNormalSides_3F,MST_VehicleDmgPosFront_3F,MST_VehicleDmgPosSides_3F,MST_MorphVertexData_3F,MST_FoliageBoneId_I16,MST_LightBlockerIntensity_1F",[1,1,2,4,8,16,32,64,128,256,512,15360,245760,262144,524288,1048576,2097152,4194304,8388608,16777216,33554432,67108864,134217728,268435456,536870912]],
+["EMeshVertexType",2,0,"MVT_StaticMesh,MVT_ProceduralMesh,MVT_SkinnedMesh,MVT_ExtSkinnedMesh,MVT_GarmentSkinnedMesh,MVT_ExtGarmentSkinnedMesh,MVT_SpeedTreeMesh,MVT_StaticMeshVehicle,MVT_SkinnedMeshVehicle,MVT_Terrain,MVT_DestructibleMesh,MVT_DestructibleMeshSkinned,MVT_SkinnedMeshLightBlocker,MVT_ExtSkinnedMeshLightBlocker,MVT_GarmentSkinnedMeshLightBlocker,MVT_ExtGarmentSkinnedMeshLightBlocker,MVT_SkinnedMeshSingleBone,MVT_ProxyMesh,MVT_ProxyWindowMesh",0],
+["ENoiseType",2,0,"NT_Random,NT_Simplex2D,NT_Simplex3D",0],
+["EParticleEventSpawnObject",2,0,"PESO_Particle,PESO_Decal",0],
+["EParticleEventType",2,0,"PET_Death,PET_OverLife,PET_OverDistance,PET_Collision,PET_PlayOneShotSoundOnSpawn,PET_Any",0],
+["ERenderDynamicDecalAtlas",2,0,"RDDA_1x1,RDDA_2x1,RDDA_2x2,RDDA_4x2,RDDA_4x4,RDDA_8x4",0],
+["ERenderDynamicDecalProjection",2,0,"RDDP_Ortho,RDDP_Sphere",0],
+["ERenderMaterialType",0,0,"RMT_Standard,RMT_Subsurface,RMT_Cloth,RMT_Eye,RMT_Hair,RMT_Foliage",0],
+["ERenderMeshStreams",2,0,"RMS_PositionSkinning,RMS_TexCoords,RMS_TangentFrame,RMS_Extended,RMS_Custom0,RMS_BindAll",[1,1,2,4,8,239]],
+["ERenderObjectType",0,0,"ROT_Static,ROT_Terrain,ROT_Road,ROT_CustomCharacter1,ROT_CustomCharacter2,ROT_CustomCharacter3,ROT_MainPlayer,ROT_NoAO,ROT_NoLighting,ROT_NoTXAA,ROT_Skinned,ROT_Character,ROT_Foliage,ROT_Grass,ROT_Vehicle,ROT_Weapon,ROT_Particle,ROT_Enemy,ROT_Blackwall1,ROT_Blackwall2",[0,1,1,10,1,1,1,1,1,1,2,1,1,1,1,1,1,1,1,1]],
+["ERenderProxyType",0,0,"RPT_None,RPT_Mesh,RPT_PointLight,RPT_SpotLight,RPT_AreaLight,RPT_Particles,RPT_Foliage,RPT_SSDecal,RPT_VectorField,RPT_FogVolume,RPT_GI,RPT_ReflectionProbe,RPT_MorphTargetMesh,RPT_LightVolume,RPT_DynamicDecalSpawner,RPT_AutoSpawner,RPT_LightBlocker",0],
+["ERenderingMode",2,0,"RM_Shaded,RM_Shaded_NoAmbient,RM_HitProxies,RM_GBufferOnly,RM_SafeMode,RM_OverlayOnly",0],
+["ERenderingPlane",2,0,"RPl_Scene,RPl_Background,RPl_Weapon",0],
+["ESSAOQualityLevel",2,0,"SSAOQUALITY_VeryLow,SSAOQUALITY_Low,SSAOQUALITY_Medium,SSAOQUALITY_High,SSAOQUALITY_VeryHigh",0],
+["ESaveFormat",2,0,"SF_PNG,SF_EXR,SF_PNG_AND_EXR",[2,30,2]],
+["ESystemNotificationTypes",2,0,"DiscOperationIndicator,GenericNotModal,AchievmentDebug,GenericMenuInfo,GenericYesNo,Generic,ExitGame,StartNewGame,NoDiscSpace,OverwriteSaveFile,OverwriteSaveFileXbCompatWarning,LoadSaveFileInGame,LoadSaveFile,DeleteSaveFile,TransferSaveFile,CorruptedSaveFile,UnreachableCloudFile,RegionMismatchSaveFile,NoPlayerProfile,GameSaved,SaveFailed,ScreenshotSaved,UnavailableForGuest,EnableTelemetry,PointOfNoReturn,PointOfNoReturnWithReward,PointOfNoReturnLootAdded,GenericMenuError,FirstModalHighPriority,ControllerDisconnected,TrialPeriodEnded,TrialPeriodTimer,FailedToRemoveTransferredSave,LoadModdedSaveFile,LoadModdedSaveFileOnUnsupportPlatform,LoadModdedSaveFilePC,ModLoadingPopup,DeprecatedModPopup,MAX",0],
+["ETextureAddressing",0,0,"TA_Wrap,TA_Mirror,TA_Clamp,TA_MirrorOnce,TA_Border",0],
+["ETextureAnimationMode",2,0,"TAM_Speed,TAM_LifeTime",0],
+["ETextureComparisonFunction",0,0,"TCF_None,TCF_Less,TCF_Equal,TCF_LessEqual,TCF_Greater,TCF_NotEqual,TCF_GreaterEqual,TCF_Always",0],
+["ETextureCompression",2,0,"TCM_None,TCM_DXTNoAlpha,TCM_DXTAlpha,TCM_RGBE,TCM_Normalmap,TCM_Normals_DEPRECATED,TCM_NormalsHigh_DEPRECATED,TCM_NormalsGloss_DEPRECATED,TCM_TileMap,TCM_DXTAlphaLinear,TCM_QualityR,TCM_QualityRG,TCM_QualityColor,TCM_HalfHDR_Unsigned,TCM_HalfHDR_Signed,TCM_Max,TCM_HalfHDR,TCM_Normals,TCM_NormalsGloss,TCM_NormalsHigh",[0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-2,-8,2,-1]],
+["ETextureFilteringMag",0,0,"TFMag_Point,TFMag_Linear",0],
+["ETextureFilteringMin",0,0,"TFMin_Point,TFMin_Linear,TFMin_Anisotropic,TFMin_AnisotropicLow",0],
+["ETextureFilteringMip",0,0,"TFMip_None,TFMip_Point,TFMip_Linear",0],
+["ETextureRawFormat",2,0,"TRF_AlphaGrayscale,TRF_TrueColor,TRF_DeepColor,TRF_Grayscale,TRF_HDRFloat,TRF_HDRHalf,TRF_HDRFloatGrayscale,TRF_Grayscale_Font,TRF_R8G8,TRF_R32UI",0],
+["ETimeOfYearSeason",2,0,"ETOYS_Spring,ETOYS_Summer,ETOYS_Autumn,ETOYS_Winter",0],
+["ETransitionType",2,0,"EET_Linear,EET_Sine,EET_Cubic,EET_Quad,EET_Quart,EET_Quint,EET_Expo,EET_Circ,EET_Back,EET_Bounce,EET_Elastic",0],
+["EntityNotificationType",2,0,"DoNotNotifyEntity,SendThisEventToEntity,SendPSChangedEventToEntity",0],
+["FunctionalTestsResultCode",2,0,"Valid,MalformedEntityDescr,EntityNotFound,ComponentNotFound,InvalidEntityType,InvalidComponentType,InvalidNodeRef,SlotNotFound,InventoryError,InvalidInputAction,InvalidInputActionCallback,EmptyContainer",[0,1,1,1,1,1,1,1,1,1,1,2]],
+["GIGIOverrideType",0,0,"Default,Override_True,Override_False",0],
+["GameplayTier",2,0,"Undefined,Tier1_FullGameplay,Tier2_StagedGameplay,Tier3_LimitedGameplay,Tier4_FPPCinematic,Tier5_Cinematic",0],
+["GpuApieBufferUsageType",0,0,"BUT_Default,BUT_Immutable,BUT_Readback,BUT_Dynamic_Legacy,BUT_Transient,BUT_Mapped,BUT_MAX",0],
+["GpuWrapApiBufferGroup",0,0,"System,MeshResource,MeshCustom,AutoSpawner,Debug,DPL,Weather,ReflectionProbe,Skinning,Lights,Video,Particles,GIManagerLitProbes,GIManagerLookup,GIManagerInterpolation,GIManagerLitBricks,GIManagerLights,GIManagerEnvVolume,GIProxyBrick,GIProxySurfel,GIProxyProbes,GIProxyFactors,GIProxyAcceleration,Raytracing,RaytracingUpload,RaytracingAS,RaytracingOMM,Decals,Instances,Materials,Multilayer,FrameResources,Misc,MorphTargets,MAX",0],
+["GpuWrapApiVertexPackingEStreamType",0,0,"ST_Invalid,ST_PerVertex,ST_PerInstance,ST_Max",-1],
+["GpuWrapApiVertexPackingePackingType",0,0,"PT_Invalid,PT_Float1,PT_Float2,PT_Float3,PT_Float4,PT_Float16_2,PT_Float16_4,PT_UShort1,PT_UShort2,PT_UShort4,PT_UShort4N,PT_Short1,PT_Short2,PT_Short4,PT_Short4N,PT_UInt1,PT_UInt2,PT_UInt3,PT_UInt4,PT_Int1,PT_Int2,PT_Int3,PT_Int4,PT_Color,PT_UByte1,PT_UByte1F,PT_UByte4,PT_UByte4N,PT_Byte4N,PT_Dec4,PT_Index16,PT_Index32,PT_Max",-1],
+["GpuWrapApiVertexPackingePackingUsage",0,0,"PS_Invalid,PS_SysPosition,PS_Position,PS_Normal,PS_Tangent,PS_Binormal,PS_TexCoord,PS_Color,PS_SkinIndices,PS_SkinWeights,PS_DestructionIndices,PS_MultilayerPaint,PS_InstanceTransform,PS_InstanceLODParams,PS_InstanceSkinningData,PS_PatchSize,PS_PatchBias,PS_ExtraData,PS_VehicleDmgNormal,PS_VehicleDmgPosition,PS_PositionDelta,PS_LightBlockerIntensity,PS_BoneIndex,PS_Padding,PS_PatchOffset,PS_Max",-1],
+["GpuWrapApieBufferChunkCategory",0,0,"BCC_Staging,BCC_Vertex,BCC_VertexUAV,BCC_Index16Bit,BCC_Index32Bit,BCC_VertexIndex16Bit,BCC_Constant,BCC_TypedUAV,BCC_Structured,BCC_StructuredUAV,BCC_StructuredAppendUAV,BCC_IndirectUAV,BCC_Index16BitUAV,BCC_Raw,BCC_ShaderTable,BCC_Invalid",0],
+["GpuWrapApieIndexBufferChunkType",0,0,"IBCT_IndexUInt,IBCT_IndexUShort,IBCT_Max",0],
+["GpuWrapApieTextureFormat",0,0,"TEXFMT_A8_Unorm,TEXFMT_R8_Unorm,TEXFMT_L8_Unorm,TEXFMT_R8G8_Unorm,TEXFMT_R8G8B8X8_Unorm,TEXFMT_R8G8B8A8_Unorm,TEXFMT_R8G8B8A8_Snorm,TEXFMT_R16_Unorm,TEXFMT_R16_Uint,TEXFMT_R32_Uint,TEXFMT_R32G32B32A32_Uint,TEXFMT_R32G32_Uint,TEXFMT_R16G16B16A16_Unorm,TEXFMT_R16G16B16A16_Uint,TEXFMT_R16G16_Uint,TEXFMT_R10G10B10A2_Unorm,TEXFMT_R16G16B16A16_Float,TEXFMT_R11G11B10_Float,TEXFMT_R16G16_Float,TEXFMT_R32G32_Float,TEXFMT_R32G32B32A32_Float,TEXFMT_R32_Float,TEXFMT_R16_Float,TEXFMT_D24S8,TEXFMT_D32FS8,TEXFMT_D32F,TEXFMT_D16U,TEXFMT_BC1,TEXFMT_BC2,TEXFMT_BC3,TEXFMT_BC4,TEXFMT_BC5,TEXFMT_BC6H_UNSIGNED,TEXFMT_BC6H_SIGNED,TEXFMT_BC7,TEXFMT_BC7_SRGB,TEXFMT_R8_Uint,TEXFMT_R8G8B8A8_Unorm_SRGB,TEXFMT_BC1_SRGB,TEXFMT_BC2_SRGB,TEXFMT_BC3_SRGB,TEXFMT_R16G16_Unorm,TEXFMT_R16G16_Sint,TEXFMT_R16G16_Snorm,TEXFMT_B5G6R5_Unorm,TEXFMT_ASTC_6x5,TEXFMT_ASTC_6x5_SRGB,TEXFMT_ASTC_6x5_R,TEXFMT_ASTC_6x5_RG,TEXFMT_ASTC_8x6,TEXFMT_ASTC_8x6_SRGB,TEXFMT_ASTC_8x6_R,TEXFMT_ASTC_8x6_RG,TEXFMT_ASTC_8x8,TEXFMT_ASTC_8x8_SRGB,TEXFMT_ASTC_8x8_R,TEXFMT_ASTC_8x8_RG,TEXFMT_ASTC_10x8,TEXFMT_ASTC_10x8_SRGB,TEXFMT_ASTC_10x8_R,TEXFMT_ASTC_10x8_RG,TEXFMT_NULL,TEXFMT_R16_Snorm,TEXFMT_B8G8R8A8,TEXFMT_B8G8R8A8_SRGB,TEXFMT_A8,TEXFMT_BC6H,TEXFMT_Float_R11G11B10,TEXFMT_Float_R16,TEXFMT_Float_R16G16,TEXFMT_Float_R16G16B16A16,TEXFMT_Float_R32,TEXFMT_Float_R32G32,TEXFMT_Float_R32G32B32A32,TEXFMT_L8,TEXFMT_R10G10B10A2,TEXFMT_R8,TEXFMT_R8G8,TEXFMT_R8G8B8A8,TEXFMT_R8G8B8X8,TEXFMT_Uint_16,TEXFMT_Uint_16_norm,TEXFMT_Uint_32,TEXFMT_Uint_R32G32B32A32",[0,1,1,1,1,1,1,1,1,1,1,1,1,2,1,1,1,1,1,1,1,1,1,1,1,2,1,1,1,1,1,1,1,1,1,1,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-67,34,-16,5,-4,-2,5,-2,1,-19,14,-15,2,37,-36,4,-1,2,5]],
+["GpuWrapApieTextureGroup",0,0,"TEXG_Generic_Color,TEXG_Generic_Grayscale,TEXG_Generic_Normal,TEXG_Generic_Data,TEXG_Generic_UI,TEXG_Generic_Font,TEXG_Generic_LUT,TEXG_Generic_MorphBlend,TEXG_Multilayer_Color,TEXG_Multilayer_Normal,TEXG_Multilayer_Grayscale,TEXG_Multilayer_Microblend",1],
+["GpuWrapApieTextureType",0,0,"TEXTYPE_2D,TEXTYPE_CUBE,TEXTYPE_ARRAY,TEXTYPE_3D",0],
+["IMaterialDataProviderDescEParameterType",0,0,"PT_None,PT_Texture,PT_Color,PT_Cube,PT_Vector,PT_Scalar,PT_Bool,PT_TextureArray,PT_StructBuffer,PT_Cpu_NameU64,PT_SkinProfile,PT_MultilayerSetup,PT_MultilayerMask,PT_HairProfile,PT_FoliageProfile,PT_TerrainSetup,PT_Gradient,PT_DynamicTexture,PT_MultilayerSetupOverride,PT_MultilayerMaskOverride,PT_MAX",0],
+["InGameConfigChangeReason",0,["ConfigChangeReason"],"Invalid,Accepted,Rejected,NeedsConfirmation,NeedsRestart",-1],
+["InGameConfigNotificationType",0,["ConfigNotificationType"],"RestartRequiredConfirmed,RestartRequiredRejected,ChangesApplied,ChangesRejected,ChangesLoadLastCheckpointApplied,ChangesLoadLastCheckpointRejected,Saved,ErrorSaving,Loaded,LoadCanceled,LoadInternalError,Refresh,LanguagePackInstalled",0],
+["InGameConfigUserSettingsLoadStatus",0,["UserSettingsLoadStatus"],"NotLoaded,InternalError,FileIsMissing,FileIsCorrupted,Loaded,ImportedFromOldVersion",0],
+["InGameConfigUserSettingsSaveStatus",0,["UserSettingsSaveStatus"],"NotSaved,InternalError,Saved",0],
+["InGameConfigVarType",0,["ConfigVarType"],"Bool,Int,Float,Name,IntList,FloatList,StringList,NameList,Button",0],
+["InGameConfigVarUpdatePolicy",0,["ConfigVarUpdatePolicy"],"Disabled,Immediately,ConfirmationRequired,RestartRequired,LoadLastCheckpointRequired",0],
+["LibTreeEParameterType",1,0,"PARAM_Bool,PARAM_Int32,PARAM_Enum,PARAM_Float,PARAM_CName,PARAM_TreeRef,PARAM_TreeRefList,PARAM_NodeRef,PARAM_Vector",[0,1,1,1,1,1,1,1,2]],
+["MorphTargetsDiffTextureSize",0,0,"TEXTURE_SIZE_1024x1024,TEXTURE_SIZE_512x512,TEXTURE_SIZE_256x256",0],
+["MorphTargetsFaceRegion",0,0,"FACE_REGION_EYES,FACE_REGION_NOSE,FACE_REGION_MOUTH,FACE_REGION_JAW,FACE_REGION_EARS,FACE_REGION_NONE",[0,1,1,1,1,-5]],
+["NavGenAgentSize",2,0,"Human,Vehicle,AgentSize_Count",0],
+["NavGenNavmeshImpact",1,0,"Walkable,Ignored,Blocking,Road,Stairs,Drones,Terrain,CrowdWalkable",[0,1,1,1,1,1,1,-6]],
+["NavGenSamplingDensity",0,0,"None,Sparse,Dense,Very_dense",0],
+["PSODescBlendModeFactor",0,0,"FAC_Zero,FAC_One,FAC_SrcColor,FAC_InvSrcColor,FAC_SrcAlpha,FAC_InvSrcAlpha,FAC_DestColor,FAC_InvDestColor,FAC_DestAlpha,FAC_InvDestAlpha,FAC_BlendFactor,FAC_InvBlendFactor,FAC_Src1Color,FAC_InvSrc1Color,FAC_Src1Alpha,FAC_InvSrc1Alpha",0],
+["PSODescBlendModeOp",0,0,"OP_Add,OP_Subtract,OP_RevSub,OP_Min,OP_Max,OP_Or,OP_And,OP_Xor,OP_nAnd,OP_nOr",0],
+["PSODescBlendModeWriteMask",0,0,"MASK_None,MASK_R,MASK_G,MASK_RG,MASK_B,MASK_RB,MASK_GB,MASK_RGB,MASK_A,MASK_RA,MASK_GA,MASK_RGA,MASK_BA,MASK_RBA,MASK_GBA,MASK_RGBA",0],
+["PSODescDepthStencilModeComparisonMode",0,0,"COMPARISON_Never,COMPARISON_Less,COMPARISON_Equal,COMPARISON_LessEqual,COMPARISON_Greater,COMPARISON_NotEqual,COMPARISON_GreaterEqual,COMPARISON_Always",0],
+["PSODescDepthStencilModeStencilOpMode",0,0,"STENCILOP_Keep,STENCILOP_Zero,STENCILOP_Replace,STENCILOP_IncreaseSaturate,STENCILOP_DecreaseSaturate,STENCILOP_Invert,STENCILOP_Increase,STENCILOP_Decrease",0],
+["PSODescPrimitiveTopologyType",2,0,"Invalid,Point,Line,Triangle,Patch",0],
+["PSODescRasterizerModeCullMode",0,0,"CULL_None,CULL_Front,CULL_Back",0],
+["PSODescRasterizerModeFrontFaceWinding",0,0,"FRONTFACE_CCW,FRONTFACE_CW",0],
+["PSODescRasterizerModeOffsetMode",0,0,"OFFSET_None,OFFSET_NormalBias,OFFSET_ShadowBias,OFFSET_DecalBias",0],
+["RenderDecalNormalsBlendingMode",0,0,"AlphaBlending,Reorient",0],
+["RenderDecalOrderPriority",0,0,"Priority0,Priority1,Priority2,Priority3",0],
+["RenderSceneLayer",0,0,"Default,Cyberspace,WorldMap",0],
+["SAnimationBufferBitwiseCompression",2,0,"ABBC_None,ABBC_24b,ABBC_16b",0],
+["SAnimationBufferBitwiseCompressionPreset",2,0,"ABBCP_Custom,ABBCP_VeryHighQuality,ABBCP_HighQuality,ABBCP_NormalQuality,ABBCP_LowQuality,ABBCP_VeryLowQuality,ABBCP_Raw",0],
+["SAnimationBufferDataCompressionMethod",2,0,"ABDCM_Invalid,ABDCM_Plain,ABDCM_Quaternion,ABDCM_QuaternionXYZSignedW,ABDCM_QuaternionXYZSignedWLastBit,ABDCM_Quaternion48b,ABDCM_Quaternion40b,ABDCM_Quaternion32b,ABDCM_Quaternion64bW,ABDCM_Quaternion48bW,ABDCM_Quaternion40bW",0],
+["SAnimationBufferOrientationCompressionMethod",2,0,"ABOCM_PackIn64bitsW,ABOCM_PackIn48bitsW,ABOCM_PackIn40bitsW,ABOCM_AsFloat_XYZW,ABOCM_AsFloat_XYZSignedW,ABOCM_AsFloat_XYZSignedWInLastBit,ABOCM_PackIn48bits,ABOCM_PackIn40bits,ABOCM_PackIn32bits",0],
+["SAnimationBufferStreamingOption",2,0,"ABSO_NonStreamable,ABSO_PartiallyStreamable,ABSO_FullyStreamable",0],
+["Sample_Replicated_Enum",2,0,"One,Two,Three",0],
+["StaticShaderInputLayout",2,0,"DebugVertexBase,DebugVertexUV,DebugVertexUV_Fullscreen,NoBuffers_Fullscreen,NoBuffers_PointList",0],
+["TestCasePhase",0,0,"Setup,Body,Wrapup",0],
+["Tier2WalkType",2,0,"Undefined,Slow,Normal,Fast",0],
+["TrafficGenDynamicImpact",1,0,"Ignored,Blocking",0],
+["TrafficGenMeshImpact",1,0,"UseNavigation,ForceIgnored,ForceBlocking",0],
+["UIGameContext",2,0,"Default,QuickHack,Scanning,DeviceZoom,BraindanceEditor,BraindancePlayback,VehicleMounted,ModalPopup,RadialWheel,VehicleRace,Berserk,CinematicCamera,Empty,DelamainTaxi",0],
+["UpdateBucketEnum",0,0,"Vehicle,Character,AttachedObject",0],
+["animAimState",2,0,"Unaimed,Aimed",0],
+["animAnimEventGenderAlt",2,0,"None,Female,Male",0],
+["animAnimNode_SetDrivenKey_InternalsEChannelType",2,0,"FloatTrack,TransX,TransY,TransZ,RotEulZ_Pitch,RotEulX_Roll,RotEulY_Yaw,ScaleX,ScaleY,ScaleZ,RotQuatX,RotQuatY,RotQuatZ,RotQuatW",0],
+["animAnimStateInterpolationType",0,0,"Linear,EaseIn,EaseOut,EaseInOut",0],
+["animAnimationType",0,0,"Normal,AdditiveFromRefPose,AdditiveFromFirstFrame,Additive,AdditiveWithoutFirstFrame",0],
+["animAxis",2,0,"X,Y,Z,NegativeX,NegativeY,NegativeZ",0],
+["animClampType",2,0,"None,Clamp,WrappedClamp",0],
+["animCompareFunc",2,0,"Equal,NotEqual,Less,LessEqual,Greater,GreaterEqual",0],
+["animConstraintWeightMode",2,0,"Static,FloatTrack",0],
+["animCoverAction",2,0,"NoAction,LeanLeft,LeanRight,StepOutLeft,StepOutRight,LeanOver,StepUp,EnterCover,SlideTo,Vault,LeaveCover,BlindfireLeft,BlindfireRight,BlindfireOver,OverheadStepOutLeft,OverheadStepOutRight,OverheadStepUp",0],
+["animCoverBehavior",2,0,"Idle,PreAction,DoAction,PostAction",0],
+["animCoverStance",2,0,"None,LowLeft,HighLeft,LowRight,HighRight",0],
+["animCoverState",2,0,"LowCover,HighCover",1],
+["animDyngConstraintLinkType",2,0,"KeepFixedDistance,KeepVariableDistance,Greater,Closer",0],
+["animDyngParticleProjectionType",2,0,"Disabled,ShortestPath,Directed",0],
+["animEAnimGraphAdditiveType",2,0,"AGAT_Local,AGAT_Ref",0],
+["animEAnimGraphCompareFunc",2,0,"AGCF_Equal,AGCF_NotEqual,AGCF_Less,AGCF_LessEqual,AGCF_Greater,AGCF_GreaterEqual",0],
+["animEAnimGraphLogicOp",2,0,"AGLO_Or,AGLO_And",0],
+["animEAnimGraphMathInterpolation",2,0,"AGMI_LINEAR,AGMI_SIN,AGMI_BEZIER",0],
+["animEAnimGraphMathOp",2,0,"AGMO_Add,AGMO_Subtract,AGMO_Multiply,AGMO_Divide,AGMO_SafeDivide,AGMO_ATan,AGMO_AngleDiff,AGMO_Length,AGMO_Abs",0],
+["animEBlendFromPoseMode",2,0,"BFPM_AlwaysOnActivation,BFPM_RequestedByTag",0],
+["animEBlendTracksMode",2,0,"AGBT_BasePose,AGBT_Interpolate,AGBT_Add",0],
+["animEBlendTypeLBC",2,0,"Linear,Smoothstep,CustomCurve",0],
+["animEDirectionToEuler",2,0,"Pitch,Yaw,Roll",0],
+["animEFootPhase",0,0,"RightUp,RightForward,LeftUp,LeftForward,NotConsidered",0],
+["animEInterpolationType",2,0,"Lerp,Slerp",0],
+["animEMotionExtractionCompressionType",2,0,"EMECT_UNCOMPRESSED,EMECT_SPLINE_MID,EMECT_UNCOMPRESSED_ALL_ANGLES,EMECT_SPLINE_LOW,EMECT_SPLINE_HIGH,EMECT_LINEAR,EMECT_UNCOMPRESSED_2D,EMECT_UNCOMPRESSED_3D_FALLBACKING,EMECT_UNCOMPRESSED_ALL_ANGLES_FALLBACKING",[0,2,1,1,1,1,1,1,1]],
+["animEResetTypeNode",2,0,"RT_Reference,RT_Indentity",0],
+["animESpace",2,0,"Local,Model,World",0],
+["animESpaceMW",2,0,"Model,World",0],
+["animETransformAxis",2,0,"X_Axis,Y_Axis,Z_Axis",[1,1,2]],
+["animEVectorWsToMsType",2,0,"Position,Direction",0],
+["animEventFilterType",2,0,"Default,AlwaysCollect,Solo,Mute",0],
+["animEventSide",2,0,"Left,Right",0],
+["animFacialEmotionTransitionType",2,0,"Natural,Fast,Blend,Instant,Custom",0],
+["animFloatTrackOperationType",2,0,"Override,Multiply,Add,Subtract,SubtractSwapped,WeightComplement",0],
+["animHitReactionType",2,0,"None,Twitch,Impact,Stagger,Pain,Knockdown,Ragdoll,Death,Block,GuardBreak,Parry,Bump",0],
+["animLeg",2,0,"Left,Right",0],
+["animLocoStateType",2,0,"LS_Pre,LS_Loop",0],
+["animLocomotionDecision",2,0,"LD_None,LD_Stop,LD_MoveTo,LD_Move",0],
+["animLocomotion_AnimType",2,0,"None,idle_stand,idle_to_idle_0,idle_to_idle_090,idle_to_idle_270,idle_to_idle_180_l,idle_to_idle_180_r,walk_0,walk_left,walk_right,jog_0,jog_left,jog_right,sprint_0,sprint_left,sprint_right,idle_to_walk_0,idle_to_jog_0,idle_to_sprint_0,walk_to_idle_0,jog_to_idle_0,sprint_to_idle_0,walk_to_idle_0_l_hard,walk_to_idle_0_r_hard,jog_to_idle_0_l_hard,jog_to_idle_0_r_hard,sprint_to_idle_0_l_hard,sprint_to_idle_0_r_hard,walk_to_jog_0,walk_to_sprint_0,jog_to_walk_0,jog_to_sprint_0,sprint_to_walk_0,sprint_to_jog_0,idle_turn_to_walk_090,idle_turn_to_walk_180_l,idle_turn_to_walk_180_r,idle_turn_to_walk_270,idle_turn_to_jog_090,idle_turn_to_jog_180_l,idle_turn_to_jog_180_r,idle_turn_to_jog_270,idle_turn_to_sprint_090,idle_turn_to_sprint_180_l,idle_turn_to_sprint_180_r,idle_turn_to_sprint_270,walk_180,jog_180,walk_0_to_walk_180_l,walk_0_to_walk_180_r,walk_180_to_walk_0_l,walk_180_to_walk_0_r,idle_to_walk_180,idle_to_jog_180,walk_to_idle_180,jog_to_idle_180,jog_0_to_jog_180_l,jog_0_to_jog_180_r,jog_180_to_jog_0_l,jog_180_to_jog_0_r,jog_to_sprint_180,walk_to_jog_180,jog_to_walk_180,idle_to_walk_090,idle_to_walk_270,walk_090,walk_270,walk_to_idle_090,walk_to_idle_270,walk_0_to_walk_090,walk_0_to_walk_270,walk_180_to_walk_090,walk_180_to_walk_270,walk_090_to_walk_0,walk_270_to_walk_0,walk_090_to_walk_180,walk_270_to_walk_180,walk_090_to_walk_270_l,walk_090_to_walk_270_r,walk_270_to_walk_090_l,walk_270_to_walk_090_r,walk_0_down_stairs,walk_0_up_stairs,walk_0_down_slope,walk_0_up_slope,jog_0_down_stairs,jog_0_up_stairs,jog_0_down_slope,jog_0_up_slope,sprint_0_down_stairs,sprint_0_up_stairs,sprint_0_down_slope,sprint_0_up_slope,walk_090_up_stairs,walk_090_down_stairs,walk_270_up_stairs,walk_270_down_stairs,walk_180_up_stairs,walk_180_down_stairs,idle_step_single_0,idle_step_single_090,idle_step_single_180,idle_step_single_270",0],
+["animLocomotion_Style",2,0,"LS_Idle,LS_Rotation,LS_Walk,LS_Jog,LS_Sprint,LS_Any",0],
+["animLookAtChestMode",2,0,"Default,NoHips,Horizontal,HorizontalNoHips,ENUM_SIZE",0],
+["animLookAtEyesMode",2,0,"Default,Horizontal,ENUM_SIZE",0],
+["animLookAtHeadMode",2,0,"Default,Horizontal,ENUM_SIZE",0],
+["animLookAtLeftHandedMode",2,0,"Default,Horizontal,ENUM_SIZE",0],
+["animLookAtLimitDegreesType",2,0,"Narrow,Normal,Wide,None",0],
+["animLookAtLimitDistanceType",2,0,"Short,Normal,Long,None",0],
+["animLookAtRightHandedMode",2,0,"Default,Horizontal,ENUM_SIZE",0],
+["animLookAtStatus",2,0,"Active,LimitReached,TransitionInProgress",[2,2,4]],
+["animLookAtStyle",2,0,"VerySlow,Slow,Normal,Fast,VeryFast",0],
+["animLookAtTwoHandedMode",2,0,"Default,Horizontal,ENUM_SIZE",0],
+["animMotionTableAction",2,0,"MTA_None,MTA_Start,MTA_Stop,MTA_Move,MTA_TurnInPlace,MTA_TransitionToBackward,MTA_BackwardMove,MTA_TransitionFromBackward,MTA_StrafeLeft,MTA_StrafeRight,MTA_ForwardToStrafeLeft,MTA_ForwardToStrafeRight,MTA_StrafeLeftToForward,MTA_StrafeRightToForward,MTA_BackwardToStrafeLeft,MTA_BackwardToStrafeRight,MTA_StrafeLeftToBackward,MTA_StrafeRightToBackward,MTA_BackwardStart,MTA_BackwardStop,MTA_StrafeLeftStart,MTA_StrafeLeftStop,MTA_StrafeRightStart,MTA_StrafeRightStop,MTA_ForwardToWalk,MTA_ForwardToJog,MTA_ForwardToSprint,MTA_HardStopLeftLeg,MTA_HardStopRightLeg,MTA_RepositionForward,MTA_RepositionLeft,MTA_RepositionRight,MTA_RepositionBackward,MTA_Custom,MTA_CrowdMove,MTA_CrowdMoveSlopes,MTA_CrowdMoveStairs,MTA_StrafeLeftToStrafeRight,MTA_StrafeRightToStrafeLeft,MTA_CrowdRelaxedStop,MTA_CrowdHardStop,MTA_CrowdSprintStop,MTA_CrowdFleeStopFront,MTA_CrowdFleeStopBack,MTA_CrowdRelaxedStart,MTA_CrowdFleeStartIdle,MTA_CrowdFleeStartMotion,MTA_CrowdDirectionalStartFast",0],
+["animMotionTableType",2,0,"MTT_None,MTT_Walk,MTT_Jog,MTT_Sprint,MTT_Custom",0],
+["animMotionTag",2,0,"MT_Invalid,Walk,Jog,Sprint",0],
+["animNodeProfileTimerMode",2,0,"Begin,End",0],
+["animParentStaticSwitchBranch",2,0,"None,TrueBranch,FalseBranch",0],
+["animPendulumConstraintType",2,0,"Cone,HingePlane,HalfCone",0],
+["animPendulumProjectionType",2,0,"Disabled,ShortestPathRotational,DirectedRotational",0],
+["animPositionProjectionType",2,0,"Disabled,ShortestPath,Directional",0],
+["animQuaternionInterpolationType",2,0,"Linear,Spherical",0],
+["animSetBoneTransformEntry_SetMethod",2,0,"NoSnapping,WholeTransform,TranslationOnly,RotationOnly",0],
+["animSpringProjectionType",2,0,"Disabled,ShortestPath",0],
+["animStackTransformsExtender_SnapToBoneMethod",2,0,"NoSnapping,WholeTransform,TranslationOnly,RotationOnly",0],
+["animStanceState",2,0,"Stand,Crouch,Kneel,Cover,Swim,Crawl",0],
+["animStateTag",2,0,"ST_Invalid,Idle,Cover",0],
+["animTransformChannel",2,0,"PosX,PosY,PosZ,RotX,RotY,RotZ,ScaleX,ScaleY,ScaleZ",0],
+["animVectorCoordinateType",2,0,"X,Y,Z,W",0],
+["animcompressionBufferTypePreset",0,0,"Spline,SIMD,TestRaw",0],
+["animcompressionFrameratePreset",0,0,"USE_30_HZ,USE_15_HZ,USE_10_HZ",0],
+["animcompressionQualityPreset",0,0,"HIGH,MID,LOW,CINEMATIC_HIGH",0],
+["audioAdvertIndoorFilter",2,0,"Always,OnlyIndoor,OnlyOutdoor",0],
+["audioAmbientGroupingVariant",2,0,"AllEntities,IndoorEntities,OutdoorEntities,AllEntitiesAllDirections,IndoorAllDirections,OutdoorAllDirections,SameRoomEntities,DifferentRoomEntities,DistanceExclusion",0],
+["audioAudioEventFlags",2,0,"NoEventFlags,SloMoOnly,Music,Unique,Metadata",[0,1,1,2,4]],
+["audioAudioVehicleCurve",2,0,"ThrottleInput,RPM,Gear",0],
+["audioBreathingTransitionComparator",2,0,"Less,Equal,Greater",0],
+["audioBreathingTransitionType",2,0,"PlayerSpeed,Event,AllEventTags,AnyEventTag",0],
+["audioClassificationMethod",2,0,"HasAnyTag,HasAllTags,NameEquals,EventNameEquals,HasAllEventTags",0],
+["audioConversationSavingStrategy",2,0,"Default,Save,DontSave",0],
+["audioDynamicReverbType",2,0,"Dynamic,StaticSmall,EnvironmentSmallStaticMedium,DynamicSource",0],
+["audioESoundCurveType",2,0,"Log3,Sine,InversedSCurve,Linear,SCurve,Exp1,ReciprocalOfSineCurve,Exp3",[0,1,2,1,1,1,1,1]],
+["audioEchoPositionType",2,0,"DynamicEnvironment,Simple",0],
+["audioEnemyState",0,0,"InCombat,Alerted,Afraid,Alive,Dead",0],
+["audioEntityEmitterContextType",2,0,"Entity_Emitter,Radio_Emitter",[0,2]],
+["audioEventActionType",2,0,"Play,PlayAnimation,SetParameter,StopSound,SetSwitch,StopTagged,PlayExternal,Tag,Untag,SetAppearanceName,SetEntityName,AddContainerStreamingPrefetch,RemoveContainerStreamingPrefetch",0],
+["audioFoleyActionType",2,0,"FastHeavy,FastMedium,FastLight,NormalHeavy,NormalMedium,NormalLight,SlowHeavy,SlowMedium,SlowLight,Walk,Run",0],
+["audioFoleyItemPriority",0,0,"P0,P1,P2,P3,P4,P5,P6",0],
+["audioFoleyItemType",0,0,"Jacket,Top,Bottom,Jewelry",0],
+["audioGameplayTier",2,0,"Undefined,Tier1_FullGameplay,Tier2_StagedGameplay,Tier3_LimitedGameplay,Tier4_FPPCinematic,Tier5_Cinematic",0],
+["audioLimitedSoundType",0,0,"Locomotion,Footsteps,Impact,Ragdoll,Physics,Destructibles,Ono,VO",0],
+["audioMaterialHardnessOverride",2,0,"None,SetAsSoft,SetAsSolid,SetAsHard",0],
+["audioMeleeHitPerMaterialType",2,0,"Light,Light_Hard,Light_Soft,Light_Solid,Light_Flesh,Light_Flesh_Head,Light_Robot,Light_Robot_Head,Light_Android,Light_Android_Head,Light_Mech,Light_Mech_Head,Light_Water,Normal,Normal_Hard,Normal_Soft,Normal_Solid,Normal_Flesh,Normal_Flesh_Head,Normal_Robot,Normal_Robot_Head,Normal_Android,Normal_Android_Head,Normal_Mech,Normal_Mech_Head,Normal_Water,Heavy,Heavy_Hard,Heavy_Soft,Heavy_Solid,Heavy_Flesh,Heavy_Flesh_Head,Heavy_Robot,Heavy_Robot_Head,Heavy_Android,Heavy_Android_Head,Heavy_Mech,Heavy_Mech_Head,Heavy_Water,Slash,Slash_Hard,Slash_Soft,Slash_Solid,Slash_Flesh,Slash_Flesh_Head,Slash_Robot,Slash_Robot_Head,Slash_Android,Slash_Android_Head,Slash_Mech,Slash_Mech_Head,Slash_Water,Cut,Cut_Hard,Cut_Soft,Cut_Solid,Cut_Flesh,Cut_Flesh_Head,Cut_Robot,Cut_Robot_Head,Cut_Android,Cut_Android_Head,Cut_Mech,Cut_Mech_Head,Cut_Water,Stab,Stab_Hard,Stab_Soft,Stab_Solid,Stab_Flesh,Stab_Flesh_Head,Stab_Robot,Stab_Robot_Head,Stab_Android,Stab_Android_Head,Stab_Mech,Stab_Mech_Head,Stab_Water,Finisher,Finisher_Hard,Finisher_Soft,Finisher_Solid,Finisher_Flesh,Finisher_Flesh_Head,Finisher_Robot,Finisher_Robot_Head,Finisher_Android,Finisher_Android_Head,Finisher_Mech,Finisher_Mech_Head,Finisher_Water,Weak,Weak_Hard,Weak_Soft,Weak_Solid,Weak_Flesh,Weak_Flesh_Head,Weak_Robot,Weak_Robot_Head,Weak_Android,Weak_Android_Head,Weak_Mech,Weak_Mech_Head,Weak_Water,Throw,Throw_Hard,Throw_Soft,Throw_Solid,Throw_Flesh,Throw_Flesh_Head,Throw_Robot,Throw_Robot_Head,Throw_Android,Throw_Android_Head,Throw_Mech,Throw_Mech_Head,Throw_Water",0],
+["audioMeleeHitType",2,0,"Light,Normal,Heavy,Slash,Cut,Stab,Finisher,Weak,Throw",0],
+["audioMeleeMaterialType",2,0,"Hard,Soft,Solid,Flesh,Robot,Android,Mech,Water",0],
+["audioMixParamsAction",2,0,"Mull,MullPercent,MullComplemtement,MullComplemtementPercent,Add",0],
+["audioMixingActionType",0,0,"VoContext,EmitterTag,SoundTag,ActorName,DisableCombatVo,GlobalParameter",0],
+["audioMusicSyncType",2,0,"Bar,Beat,Grid,User,Transition,EntryCue,ExitCue",0],
+["audioNumberComparer",0,0,"Equal,NotEqual,Greater,GreaterOrEqual,Lower,LowerOrEqual",0],
+["audioNumberOperation",0,0,"SetEqual,Add,Subtract,MultiplyBy,DivideBy",0],
+["audioObstructionTestPattern",2,0,"Direct,Cone",0],
+["audioObstructionTestType",2,0,"SingleShot,Continuous",0],
+["audioRadioSoundType",0,0,"Song,AnnouncementScene",0],
+["audioRadioSpeakerType",2,0,"Stanley,MaximumMike,PoliceDispatch,Kurtz,Ash,None",0],
+["audioReflectionVariant",2,0,"WorldSpaceFixedDrections,LocalSpaceFixedDirections,FindingMaximumFaceAlignemnt,LocalSpaceSideDirections,FindingMaximumFaceAligment2Sides",0],
+["audioTrafficVehicleAudioAction",2,0,"StartEngine,StopEngine,StartWheel,StopWheel,StartRainLoop,StopRainLoop,Horn,HornForced,DisableAbilityToPlayRadio,StartBrakeLoop,EndBrakeLoop,ApplyBrake,ReleaseBrake",0],
+["audioTriggerEffectMode",0,0,"Off,Feedback,Weapon,Vibration",0],
+["audioTriggerEffectTarget",0,0,"L2,R2,Both",0],
+["audioVoBarkType",2,0,"None,Curse,Morale,Combat_Aggro,Combat_Despair,Stealth_Curious",0],
+["audioVoCpoCharacter",2,0,"None,Solo,Assassin,Techie,Netrunner",0],
+["audioVoGruntInterruptMode",2,0,"DontInterrupt,PlayOnlyOnInterrupt,CanInterrupt",0],
+["audioVoGruntType",2,0,"None,PainLong,AgroShort,AgroLong,LongFall,Death,SilentDeath,Grapple,GrappleMovement,EnvironmentalKnockdown,Bump,Curious,Fear,Jump,EffortLong,DeathShort,Greet,LaughHard,LaughSoft,Phone,BraindanceExcited,BraindanceFearful,BraindanceNeutral,BraindanceSexual,PainShort,Effort",[-1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2]],
+["audioWeaponBulletType",2,0,"standard,sniper,shot,rail,automatic,smart,smart_sniper,hmg",0],
+["audioWeaponShellCasingDirection",2,0,"rightFront,rightBack,leftFront,leftBack",0],
+["audioWeaponShellCasingMode",2,0,"none,onShoot,onReload",0],
+["audioWeaponShellCasingType",2,0,"standard,large,cartridge",0],
+["audioWeaponTailEnvironment",2,0,"InteriorDefault,InteriorWide,ExteriorWide,ExteriorUrbanNarrow,ExteriorUrbanStreet,ExteriorUrbanStreetWide,ExteriorUrbanOpen,ExteriorUrbanEnclosed,ExteriorBadlandsOpen,ExteriorBadlandsCanyon",0],
+["audiobreathingEventTag",0,0,"Walk,Jog,Run,Sneak,Cloth,FootStepRegular,FootStepSprint,LandingRegular,LandingHard,LandingVeryHard,Climb,Jump,Player,Stop,Drop_Body,Pick_Up_Body,Standing_Event",0],
+["audiobreathingLoopBehavior",0,0,"TimedBreathing,BreathEvery2ndStep,BreathEveryStep,HoldingBreath",0],
+["audiottsvoicesFemale",2,0,"Olivia,Emily,Jessica,Sophie,Elizabeth,Carolina,Sarah",7],
+["audiottsvoicesMale",2,0,"Andrew,Oliver,Jack,Harry,Simon,Charlie,Thomas",0],
+["audiottsvoicesPolishFemale",2,0,"Iwona,Paulina",16],
+["audiottsvoicesPolishMale",2,0,"Mateusz,Pawel",14],
+["communityECommunitySpawnTime",0,0,"Morning,Day,Evening,Night,Midnight,_1_00,_2_00,_3_00,_4_00,_5_00,_6_00,_7_00,_8_00,_9_00,_10_00,_11_00,_12_00___Noon,_13_00,_14_00,_15_00,_16_00,_17_00,_18_00,_19_00,_20_00,_21_00,_22_00,_23_00",0],
+["communityESquadType",0,0,"Global,Community,Security,Unknown",0],
+["curveEInterpolationType",0,0,"EIT_Constant,EIT_Linear,EIT_BezierQuadratic,EIT_BezierCubic,EIT_Hermite",0],
+["curveESegmentsLinkType",0,0,"ESLT_Normal,ESLT_Smooth,ESLT_SmoothSymmetric",0],
+["entAnimParamSlotFunction",2,0,"RenderingPlane,Visibility",0],
+["entAppearanceStatus",0,0,"None,Proxy,Appearance",0],
+["entAttachmentTarget",2,0,"Transform,TargetPosition",0],
+["entAudioDismembermentPart",2,0,"Head,Leg,Arm",0],
+["entDebug_ShapeType",0,0,"Sphere,Box,Capsule,Cylinder",0],
+["entEBindingDirection",0,0,"BindToSource,BindToDestination",0],
+["entEntitySpawnPriority",0,0,"Background,Normal,Immediate,Paramount,Critical",0],
+["entEntityUserComponentResolutionMode",0,0,"Select,Suppress",0],
+["entForcedLodDistance",0,0,"Default,Background,Regular,Cinematic,Vehicle,CinematicVehicle,VehicleInterior,VehicleDecoration,ConsoleLOD",0],
+["entMeshComponentLODMode",0,0,"AlwaysVisible,Appearance,AppearanceProxy",0],
+["entRenderToTextureFeaturesPlatform",0,0,"RTFP_All,RTFP_PC,RTFP_PC_PS5_XSX,RTFP_Consoles,RTFP_None",0],
+["entRenderToTextureMode",0,0,"Shaded,GBufferOnly",0],
+["entRepellingShape",2,0,"Sphere,Capsule",0],
+["entRepellingType",0,0,"Debris,BigObjects,WindImpulse,WaterImpulse",0],
+["entTemplateComponentResolveMode",0,0,"AutoSelect,Select,Suppress",0],
+["entVertexAnimationMapperSourceType",2,0,"FloatTrack,TranslationX,TranslationY,TranslationZ,RotationQuatX,RotationQuatY,RotationQuatZ,RotationQuatW",0],
+["entVisibilityParamSource",0,0,"PhantomEntitySystem",7],
+["entdismembermentResourceSetE",0,0,"BARE,BARE1,BARE2,BARE3,GARMENT,GARMENT1,GARMENT2,GARMENT3,CYBER,CYBER1,CYBER2,CYBER3,MIXED,MIXED1,MIXED2,MIXED3,NONE",0],
+["entdismembermentSimulationTypeE",1,0,"NONE,DANGLE",[0,128]],
+["entragdollActivationRequestType",2,0,"Default,Animated,Forced",0],
+["envUtilsNeighborMode",0,0,"eCLOSEST,eONLY_GLOBAL,eONLY_SELF,eFILL_SURROUNDING",0],
+["envUtilsReflectionProbeAmbientContributionMode",0,0,"eNO_AMBIENT_CONTRIBUTION,eALLOW_AMBIENT_CONTRIBUTION,eOVERRIDE_GI_AMBIENT",0],
+["gameAIDirectorTensionEventType",2,0,"Time,Progress,DealingDamage,TakingDamage,Kill",0],
+["gameAggregationType",2,0,"AND,OR",0],
+["gameAlwaysSpawnedState",0,0,"default__false_,true_,false_",0],
+["gameAppearanceSource",2,0,"EntityResource,PopulationSpawner,CommunityEntry,CommunityAppearancePicker,TweakDBRecord,VisualTag,Invalid",[0,1,1,1,1,1,2]],
+["gameAutodriveDestinationType",2,0,"None,PlayerTracked,Quest",0],
+["gameAutodriveLaneValidityResult",2,0,"OnValidLane,NotOnValidLane,NotOnRoad",0],
+["gameBinkVideoAction",0,0,"Undefined,Start,Stop",0],
+["gameBoolSignalAction",2,0,"None,TurnOn,TurnOff",0],
+["gameBreachUITrackingChange",2,0,"NoChange,StartedNew,StoppedOnTimeout,StoppedOnTargetDeath,StoppedOnDestroyed,StoppedForced,Hidden,Unhidden",[0,1,1,1,3,1,1,1]],
+["gameCallbackLifetime",2,0,"Session,Forever",0],
+["gameCallbackRunMode",2,0,"Default,Once,OncePerTarget",0],
+["gameCameraCurve",2,0,"CentricPitchOfSpeed,CentricVerticalOffsetOfSpeed,BoomLengthOfSpeed,BoomLengthOfAcc,BoomPitchOfSpeed,BoomPitchOfGlobalVehiclePitch,BoomYawOfTurnCoeff,BoomYawRotateRateOfSpeed,FOVOfSpeed,PivotOffsetXOfTurnCoeff,PivotOffsetZOfTurnCoeff,COUNT",0],
+["gameCityAreaType",2,0,"Undefined,PublicZone,SafeZone,RestrictedZone,DangerousZone",0],
+["gameCombinedStatOperation",2,0,"Addition,Subtraction,Multiplication,Division,Modulo,Invert,ComplementMultiplication,Count,Invalid",0],
+["gameComparisonType",2,0,"EQUAL,NOT_EQUAL,LESS,GREATER,LESS_OR_EQUAL,GREATER_OR_EQUAL",0],
+["gameContactType",2,0,"Caller,Texter",0],
+["gameCoverHeight",2,0,"Invalid,Low,High",0],
+["gameCrowdCreationDataMergeMode",0,0,"Average,Override",0],
+["gameCrowdEntryType",0,0,"Pedestrian,Vehicle,AV",0],
+["gameDamageCallbackType",2,0,"HitTriggered,HitReceived,PipelineProcessed,MissTriggered,COUNT,INVALID",0],
+["gameDamageListenerPipelineType",2,["DMGPipelineType"],"None,Damage,ProjectedDamage,All",[0,1,1,-3]],
+["gameDamagePipelineStage",2,0,"PreProcess,Process,ProcessHitReaction,PostProcess,COUNT,INVALID",0],
+["gameDebugViewETextAlignment",2,0,"Left,Center,Right",-1],
+["gameDelayContext",2,0,"Standard_TD,Standard_ND,Quest_TD,SpawnManager_ND",[1,1,2,4]],
+["gameDifficulty",2,0,"Easy,Hard,VeryHard,Story",0],
+["gameDismBodyPart",2,0,"HEAD,LEFT_ARM,RIGHT_ARM,LEFT_LEG,RIGHT_LEG,BODY",[1,13,98,784,6272,1024]],
+["gameDismWoundType",2,0,"CLEAN,COARSE,HOLE",[1,1,62]],
+["gameDynamicVehicleType",2,["DynamicVehicleType"],"None,Car,AV,RoadBlockade,RoadBlockadeWithAV",0],
+["gameEActionFlags",1,0,"NONE,USE_ANIMATION,USE_MOVEMENT",0],
+["gameEActionStatus",2,0,"STATUS_INVALID,STATUS_BOUND,STATUS_READY,STATUS_PROGRESS,STATUS_COMPLETE,STATUS_FAILURE",0],
+["gameEAreaShape",1,0,"NONE,SPHERE,CUBE,COUNT",0],
+["gameEAreaType",1,0,"NONE,LOCATION,AFFILIATION,COUNT",0],
+["gameECharacterStance",2,0,"Stance_Stand,Stance_Crouch,Stance_Kneel,Stance_Cover,Stance_Standing_Cover,Stance_Crouching_Cover",0],
+["gameEContinuousMode",2,0,"None,Start,Stop",0],
+["gameEEquipmentManagerState",2,0,"InfiniteAmmo",1],
+["gameEHotkey",2,["EHotkey"],"INVALID,DPAD_UP,DPAD_DOWN,DPAD_RIGHT,RB,LBRB",-1],
+["gameEInventoryFlags",2,0,"MustSave",1],
+["gameEItemIDFlag",0,0,"Preview",1],
+["gameELootGenerationType",2,0,"DropChance,NumberBased,Weights,Count",0],
+["gameEMaterialZone",0,0,"Zero,One,Two,Three",0],
+["gameEPowerDifferential",2,0,"IMPOSSIBLE,HARD,NORMAL,EASY,TRASH",[-6,3,5,2,1]],
+["gameEPrerequisiteType",2,0,"None,NestedPrereq,StatValue,StatPoolValue,HealthAbsolute,HealthPercent,ItemInInventory,ItemEquipped,ItemCount,QuestAchieved,WasScanned,Attitude,Count",0],
+["gameESlotState",2,["ESlotState"],"Taken,Empty,Available",0],
+["gameEStatFlags",2,0,"Bool,EquipOnPlayer,EquipOnNPC,ExcludeRootCombination",[1,1,2,4]],
+["gameEStatProviderDataSource",2,["EStatProviderDataSource"],"gameItemData,InventoryItemData,InnerItemData,Invalid",0],
+["gameEffectAction_KillFXAction",2,0,"Stop,BreakLoop",0],
+["gameEffectExecutor_AnimFeatureApplyTo",2,0,"Target,Instigator",0],
+["gameEffectHitDataType",0,0,"Entity,Node,Static",0],
+["gameEffectObjectFilter_AxisRangeAxis",2,0,"X,Y,Z",0],
+["gameEffectObjectFilter_EntityTypeEntityTypeFilter",2,0,"Puppet,Device",0],
+["gameEffectObjectFilter_HitTypeAction",2,0,"Accept,Reject",0],
+["gameEffectTriggerPositioningType",2,0,"PlayerRoot,CameraRoot,AtSpawn,XYCameraZPlayer,XYPlayerZCamera,XYCameraZTerrain,XYPlayerZTerrain",0],
+["gameEffectTriggerRotationType",2,0,"None,AtSpawn,Continuous",0],
+["gameEnemyStealthAwarenessState",2,0,"Relaxed,Aware,Alerted,Combat",0],
+["gameEntityReferenceType",0,0,"EntityRef,Tag,SlotID,SceneActorContextName",0],
+["gameEntitySpawnerEventType",2,0,"Spawn,Despawn,Death",2],
+["gameEntityStubClass",0,0,"Other,Puppet,Vehicle",0],
+["gameEquipAnimationType",2,0,"Default,Instant,FirstEquip,HACK_ForceInstantEquip",0],
+["gameEquipmentSetType",2,["EEquipmentSetType"],"Offensive,Defensive,Cyberware",0],
+["gameFearStage",0,0,"Relaxed,Stressed,Alarmed,Panic",0],
+["gameGameVersion",2,0,"CP77_Initial,CP77_Development,CP77_GoldMaster,CP77_ActualGoldMaster,CP77_AlmostPatchDay0,CP77_PatchDay0,CP77_PatchDay0_Hotfix1,CP77_PatchDay0_Hotfix2,CP77_PatchDay0_Hotfix2_V2,CP77_PatchDay0_Hotfix3,CP77_PatchDay0_ChristmasHotfix,CP77_PatchDay0_Hotfix4_Internal,CP77_Patch_1_Internal,CP77_Patch_1_1,CP77_Patch_1_1_Hotfix1,CP77_Patch_1_1_Hotfix2,CP77_Patch_1_2,CP77_Patch_1_2_Hotfix1,CP77_Patch_1_2_Hotfix2,CP77_Patch_1_2_Hotfix3,CP77_Patch_1_2_Hotfix4_dlc1,CP77_Patch_1_3,CP77_Patch_1_3_Hotfix1,CP77_Patch_1_4,CP77_Patch_1_3_Development,CP77_Patch_1_5,CP77_Patch_1_5_Hotfix1,CP77_Patch_1_5_Actual_Hotfix1,CP77_Patch_1_5_Development,CP77_Patch_1_6,CP77_Patch_1_6_Hotfix1,CP77_Patch_1_6_Hotfix2,CP77_Patch_1_6_Hotfix3,CP77_Patch_2_0,CP77_Patch_2_0_Hotfix1,CP77_Patch_2_0_Hotfix2,CP77_Patch_2_1,CP77_Patch_2_1_Hotfix1,CP77_Patch_2_1_Hotfix2,CP77_Patch_2_1_Hotfix3,CP77_Patch_2_2,CP77_Patch_2_2_Hotfix1,CP77_Patch_2_3,CP77_Patch_2_3_Hotfix1,CP77_Patch_2_3_Development,CP77_Patch_2_4,CP77_Patch_2_4_Development,Current,CP77_Patch_2_5_Hotfix1,CP77_Patch_2_5_Development",[0,1,1,1,1,1,1,1,1,1,1,1,1,1088,10,10,80,10,10,10,10,60,1,9,89,101,10,10,79,1,10,10,10,370,10,10,80,10,10,17,63,10,90,10,89,1,99,1,10,89]],
+["gameGameplayEventFlag",2,0,"Ai,Trigger,Component,Script",[1,1,2,4]],
+["gameGlobalTierSubtype",0,0,"Quest,Supervisor",0],
+["gameGodModeType",2,0,"Invulnerable,Immortal,Mortal",0],
+["gameGrenadeThrowStartType",2,0,"Invalid,LeftSide,RightSide,Top,Count",0],
+["gameInitalChoiceStage",2,["telemetryInitalChoiceStage"],"None,Difficulty,LifePath,Gender,Customizations,Attributes,Finished",0],
+["gameInventoryItemAttachmentType",2,["InventoryItemAttachmentType"],"Generic,Dedicated",0],
+["gameInventoryItemShape",0,["EInventoryItemShape"],"SingleSlot,DoubleSlot",0],
+["gameItemComparisonState",2,["ItemComparisonState"],"Default,NoChange,Better,Worse",0],
+["gameItemDisplayContext",2,["ItemDisplayContext"],"None,Vendor,Tooltip,VendorPlayer,GearPanel,Backpack,DPAD_RADIAL,Attachment,Ripperdoc,Crafting,ItemChooser",0],
+["gameItemEquipContexts",2,0,"LastWeaponEquipped,LastUsedMeleeWeapon,LastUsedRangedWeapon,Gadget,MeleeCyberware,LauncherCyberware,Fists,TutorialCyberware",0],
+["gameItemIconGender",0,["ItemIconGender"],"Female,Male",0],
+["gameItemUnequipContexts",2,0,"AllWeapons,HeadClothing,FaceClothing,OuterChestClothing,InnerChestClothing,LegClothing,FootClothing,AllClothing,RightHandWeapon,LeftHandWeapon,AllQuestItems,AllItems",0],
+["gameJournalBriefingContentType",2,0,"MapLocation,VideoContent,Paperdoll",0],
+["gameJournalCallbackOption",2,["JournalCallbackOption"],"DoNotFire,Fire",0],
+["gameJournalChangeType",2,["JournalChangeType"],"Undefined,Direct,Indirect,IndirectDependent",0],
+["gameJournalEntryState",2,0,"Undefined,Inactive,Active,Succeeded,Failed",0],
+["gameJournalEntryUserState",0,0,"Undefined,Inactive,Active,Succeeded,Failed,Read,Open",0],
+["gameJournalListenerType",2,0,"State,Visited,Tracked,Untracked,Counter,StateDelay,ObjectiveOptional,ChoiceEntry",0],
+["gameJournalNotifyOption",2,["JournalNotifyOption"],"Undefined,DoNotNotify,Notify",0],
+["gameJournalQuestType",2,0,"MainQuest,SideQuest,MinorQuest,StreetStory,CyberPsycho,Contract,VehicleQuest,ApartmentQuest,CourierQuest,CourierSideQuest",0],
+["gameKillType",2,0,"Normal,Defeat",0],
+["gameLoSMode",2,0,"Invalid,Keep,Avoid",0],
+["gameLootItemType",0,["LootItemType"],"Default,Quest,Shard",0],
+["gameMessageSender",2,0,"NPC,Player",0],
+["gameModSettingType",2,0,"BooleanToggle,FloatSlider,IntSlider,KeybindsToggle,ComboToggle",0],
+["gameMountDescriptorMountType",2,["MountDescriptor_MountingType"],"Unmounted,KeepState,Vehicle,MovingPlatform",[0,1,2,1]],
+["gameMountingObjectSubType",2,0,"Invalid,Car,Bike",-1],
+["gameMountingObjectType",2,0,"Invalid,Object,Vehicle,Puppet,Platform",-1],
+["gameMountingRelationshipType",2,0,"Invalid,Parent,Child",-1],
+["gameMountingSlotRole",2,0,"Invalid,Driver,Passenger,Passenger_FR,Passenger_BL,Passenger_BR",-1],
+["gameMovingPlatformLoopType",2,0,"NoLooping,Bounce,Repeat",0],
+["gameMovingPlatformMovementInitializationType",2,0,"Time,Speed",0],
+["gameMuppetComparisonReportItemType",2,0,"Different,WithinTolerance,Equal",0],
+["gameMuppetDebugCommand",2,0,"None,Kill,KillAll",0],
+["gameMuppetInputActionType",2,0,"Unknown,Impulse,Press",0],
+["gameMuppetMoveStyle",2,0,"Invalid,Walk,Sprint,Crouch,WalkAim,GravityOnly",0],
+["gameOnlineSystemErrors",2,["GOGRewardsSystemErrors"],"None,RequestFailed,TemporaryFailure,NoInternetConnection,NotSignedInGalaxy,NotSignedInLauncher,NotSignedInGame",0],
+["gameOnlineSystemStatus",2,["GOGRewardsSystemStatus"],"Uninitialized,GeneratingCPID,CheckingRegistrationStatus,RegistrationPending,Registered,Error",0],
+["gamePSMBodyCarrying",2,0,"Any,Default,PickUp,Carry,Dispose,Drop,Aim,Throw",-1],
+["gamePSMBodyCarryingStyle",2,0,"Any,Default,Friendly,Strong,WoundedSoldier",0],
+["gamePSMCombat",2,0,"Any,Default,InCombat,OutOfCombat,Stealth",-1],
+["gamePSMCover",2,0,"Any,Default,InCover,Peek,Lean,OutOfCover",-1],
+["gamePSMDetailedLocomotionStates",2,0,"NotInBaseLocomotion,Stand,AimWalk,Crouch,Sprint,Slide,SlideFall,Dodge,Climb,Vault,Ladder,LadderSprint,LadderSlide,LadderJump,Fall,AirThrusters,AirHover,SuperheroFall,Jump,DoubleJump,ChargeJump,HoverJump,DodgeAir,RegularLand,HardLand,VeryHardLand,DeathLand,SuperheroLand,SuperheroLandRecovery,Knockdown,CrouchSprint,Felled",0],
+["gamePSMFallStates",2,0,"Default,RegularFall,SafeFall,FastFall,VeryFastFall,DeathFall",0],
+["gamePSMHighLevel",2,0,"Any,Default,SceneTier1,SceneTier2,SceneTier3,SceneTier4,SceneTier5,Swimming",-1],
+["gamePSMLandingState",2,0,"Default,RegularLand,HardLand,VeryHardLand,DeathLand,SuperheroLand,SuperheroLandRecovery",0],
+["gamePSMLocomotionStates",2,0,"Any,Default,Crouch,Sprint,Kereznikov,Jump,Vault,Dodge,DodgeAir,Workspot,Slide,SlideFall,CrouchSprint,CrouchDodge",[-1,1,1,1,1,2,1,1,1,1,1,1,1,1]],
+["gamePSMMelee",2,0,"Any,Default,Attack,Block",-1],
+["gamePSMRangedWeaponStates",2,0,"Any,Default,Charging,Reload,QuickMelee,NoAmmo,Ready,Safe,Overheat,Shoot",-1],
+["gamePSMSwimming",2,0,"Any,Default,Surface,Diving,Climbing",-1],
+["gamePSMTakedown",2,0,"Any,Default,EnteringGrapple,Grapple,Leap,Takedown",-1],
+["gamePSMTimeDilation",2,0,"Any,Default,Sandevistan,Photomode",-1],
+["gamePSMUpperBodyStates",2,0,"Any,Default,SwitchItems,SwitchCyberware,Reload,TemporaryUnequip,ForceEmptyHands,Aim,DualWield",-1],
+["gamePSMVehicle",2,0,"Any,Default,Driving,Combat,Passenger,Transition,Turret,DriverCombat,Scene",-1],
+["gamePSMVision",2,0,"Any,Default,Focus",-1],
+["gamePSMVitals",2,0,"Alive,Dead,Resurrecting",0],
+["gamePSMWeaponStates",2,0,"Any,Default,NoAmmo,Ready,Safe",-1],
+["gamePSMZones",2,0,"Any,Default,Public,Safe,Restricted,Dangerous",-1],
+["gamePhantomEntityState",2,0,"RootMotion,Workspot,MoveOnSpline",0],
+["gamePlatformMovementState",2,0,"Stopped,Paused,MovingUp,MovingDown",0],
+["gamePlayerCoverDirection",2,0,"None,Up,Left,Right",-1],
+["gamePlayerCoverMode",2,0,"None,Auto,Manual",0],
+["gamePlayerObstacleSystemQueryType",2,0,"Climb_Vault,Covers,AverageNormal",0],
+["gamePlayerStateMachine",2,0,"Locomotion,UpperBody,Weapon,HighLevel,Projectile,Vision,TimeDilation,CoverAction,IconicItem,Combat,Vehicle,Takedown",0],
+["gamePopulationEntityPriority",0,0,"Quest,Community,Crowd",0],
+["gamePopupPosition",2,["PopupPosition"],"Undefined,UpperRight,UpperLeft,LowerLeft,LowerRight,Center",0],
+["gamePuppetVehicleState",2,["PuppetVehicleState"],"IdleMounted,IdleStand,CombatWindowed,CombatSeated,Turret,GunnerSlot",0],
+["gameQuestGuidanceMarkerPathfindingType",2,0,"Auto,Navmesh,Traffic",0],
+["gameRegular1v1FinisherScenarioPivotSetting",0,0,"AttackerSlidesAndRotates_TargetStandsStill,AttackerStandsStill_TargetSlidesAndRotates",0],
+["gameReprimandMappinAnimationState",2,0,"None,Normal,Fast",0],
+["gameSaveLockReason",2,0,"Nothing,Combat,Scene,Quest,Script,Boundary,MainMenu,LoadingScreen,PlayerStateMachine,PlayerState,Tier,NotEnoughSlots,NotEnoughSpace,PlayerOnMovingPlatform,SyncToMusicIsEnabledInAnyActiveScene,PhotoMode,GameServices",0],
+["gameScanningMode",2,0,"Inactive,Light,Heavy",0],
+["gameScanningState",2,0,"Default,Started,Stopped,Complete,ShallowComplete,Reset",0],
+["gameSceneAnimationMotionActionParamsEasingType",2,0,"Linear,SinusoidalEaseInOut,QuadraticEaseIn,QuadraticEaseOut,CubicEaseInOut,CubicEaseIn,CubicEaseOut",0],
+["gameSceneAnimationMotionActionParamsMotionType",2,0,"Rid,Anim",0],
+["gameSceneAnimationMotionActionParamsPlacementMode",2,0,"Blend,TeleportToStart,PlayAtActorPosition",0],
+["gameScriptTaskExecutionStage",2,0,"Any,PostPhysics",0],
+["gameScriptedBlackboardStorage",2,0,"Default",0],
+["gameSharedInventoryTag",2,0,"None,PlayerStash",[0,1000000]],
+["gameSimpleMessageType",2,["SimpleMessageType"],"Undefined,Negative,Neutral,Vehicle,Apartment,Relic,Money,Reveal,Boss,Twintone,Police,Autodrive,TwintoneNegative,Connection,DelamainTaxi,Reaper,HandScan",0],
+["gameSmartObjectInstanceEntryType",2,0,"UseEntryAnimation,UseLocomotion",0],
+["gameSmartObjectPointType",2,0,"Entry,Exit,Action",0],
+["gameSmartObjectType",2,0,"Default,LadderUp,LadderDown,JumpOnSameLevel,Jump3mUp,Jump3mDown,Climb110cmUp,Climb110cmDown,Climb200cmUp,Climb200cmDown,Climb300cmUp,Climb300cmDown,Vault10cm,Vault40cm,Vault100cm,ChargedJump400cmUp,ChargedJump400cmDown,ChargedJump600cmUp,ChargedJump600cmDown,ChargedJump800cmUp,ChargedJump800cmDown,ThrusterJumpUp,ThrusterJumpDown,Climb400cmDown,Jump4mDown,VaultJump7mDown",0],
+["gameSpawnInViewState",0,0,"default__true_,true_,false_",0],
+["gameStatIDType",0,0,"EntityID,ItemID,Invalid",0],
+["gameStatModifierType",2,0,"Additive,AdditiveMultiplier,Multiplier,Count,Invalid",0],
+["gameStatObjectsRelation",2,0,"Self,Owner,Root,Parent,Target,Player,Instigator,Count,Invalid",[0,1,1,1,1,1,1,1,2]],
+["gameStatPoolDataBonusType",0,0,"None,Persistent,NonPersistent",0],
+["gameStatPoolDataStatPoolModificationStatus",0,0,"Regeneration,Decay,NoModification",0],
+["gameStatPoolDataValueChangeMode",0,0,"Normal,IncreasingOnly,DecreasingOnly,NonZero",0],
+["gameStatPoolModificationTypes",2,0,"Regeneration,Decay",0],
+["gameStatPoolModifierProperty",2,0,"RangeBegin,RangeEnd,StartDelay,ValuePerSec,Enabled,DelayOnChange,Count",0],
+["gameStatsBundleOwnerType",2,0,"None,Cleared,UniqueItem,StackableItem,InnerItem,Entity,Stub,Reinitialized,Count,Invalid",0],
+["gameStoryTier",0,0,"Gameplay,Cinematic",0],
+["gameStubMappinType",0,0,"None,Police,PoliceVehicle,Vehicle",0],
+["gameTStatModifier",0,0,"Constant,Random,Curve,Combined,Count,Invalid",0],
+["gameTargetingSet",2,["TargetingSet"],"Visible,ClearlyVisible,Frustum,Complete,None",0],
+["gameTelemetryDamageSituation",2,0,"Irrelevant,EnemyToPlayer,EnemyToCompanion,PlayerToEnemy,CompanionToEnemy,PlayerToPlayer",0],
+["gameTelemetryHitDefenseType",2,["telemetryHitDefenseType"],"Block,Deflect",0],
+["gameTelemetryMilestoneType",2,0,"StartFact,ImportantFact,Reward,EndReward,EndFact,Invalid",0],
+["gameTelemetryMovementType",2,["telemetryMovementType"],"Jump,DoubleJump,ChargedJump,Dodge,AirDodge",0],
+["gameTickableEventState",2,0,"Idle,FirstTick,NormalTick,LastTick,Canceled",0],
+["gameTransformAnimation_MoveOnSplineRotationMode",2,0,"Disabled,Yaw,PitchAndYaw",0],
+["gameTransformAnimation_RotateOnAxisAxis",2,0,"X,Y,Z",0],
+["gameTutorialBracketType",2,["TutorialBracketType"],"WidgetArea,CustomArea",0],
+["gameVehicleCommonCurve",2,0,"RPMLimit,ForcedBrakeForce,COUNT",0],
+["gameVehicleCurve",2,0,"SpeedToWheelMaxTurn,InputToWheelMaxTurn,SpeedToWheelTurnSpeed,InputToWheelTurnSpeed,COUNT",0],
+["gameVideoType",0,["VideoType"],"Tutorial_720x405,Tutorial_1024x576,Tutorial_1280x720,Tutorial_1360x768,Tutorial_1500x847,Unknown",0],
+["gameVisionModePatternType",2,["VisionModePatternType"],"Default,Netrunner",0],
+["gameVisionModeType",2,0,"Default,Focus",0],
+["gameWardrobeClothingSetIndex",2,0,"Slot1,Slot2,Slot3,Slot4,Slot5,Slot6,Slot7,COUNT,INVALID",0],
+["gameWorkspotSlidingBehaviour",2,["WorkspotSlidingBehaviour"],"DontPlayAtResourcePosition,PlayAtResourcePosition,SlideActorAndRotateDevice",0],
+["gameaudioeventsSurfaceDirection",2,0,"Normal,WallLeft,WallRight",0],
+["gamecheatsystemFlag",2,0,"God_Immortal,God_Invulnerable,Resurrect,IgnoreTimeDilation,BypassMagazine,InfiniteAmmo,Kill,Invisible",[1,1,2,4,8,16,32,64]],
+["gamedataAIActionSecurityAreaType",2,0,"DANGEROUS,DISABLED,RESTRICTED,SAFE,Count,Invalid",0],
+["gamedataAIActionSecurityNotificationType",2,0,"COMBAT,DEESCALATE,DEFAULT,ILLEGAL_ACTION,REPRIMAND_ESCALATE,REPRIMAND_SUCCESSFUL,SECURITY_GATE,Count,Invalid",0],
+["gamedataAIActionTarget",2,0,"AssignedVehicle,CombatTarget,CommandCover,CommandMovementDestination,ConsideredCover,CurrentCover,CurrentNetrunnerProxy,CustomWorldPosition,DesiredCover,FriendlyTarget,FurthestNavigableSquadmate,FurthestSquadmate,FurthestThreat,HostileOfficer,In_LastKnownPosition,MountedVehicle,MovementDestination,NearestDefeatedSquadmate,NearestNavigableSquadmate,NearestSquadmate,NearestThreat,NetrunnerProxy,ObjectOfInterest,Out_LastChasePosition,Out_SearchPosition,Owner,Player,PointOfInterest,RingBackDestination,RingBackLeftDestination,RingBackRightDestination,RingFrontDestination,RingFrontLeftDestination,RingFrontRightDestination,RingLeftDestination,RingRightDestination,SelectedCover,SpawnPosition,SquadOfficer,StimSource,StimTarget,TargetDevice,TargetItem,TeleportPosition,TopFriendly,TopThreat,VisibleFurthestThreat,VisibleNearestThreat,VisibleTopThreat,Count,Invalid",0],
+["gamedataAIActionType",2,0,"BackUp,BattleCry,Block,CallOff,Charge,Crouch,Dash,GrenadeThrow,GroupReaction,Investigate,Melee,Peek,Quickhack,Reprimand,Search,Shoot,Sync,TakeCover,Takedown,Taunt,Count,Invalid",0],
+["gamedataAIAdditionalTraceType",2,0,"Chest,Hip,Knee,Undefined,Count,Invalid",0],
+["gamedataAIComparison",2,0,"Equal,Greater,GreaterOrEqual,Less,LessOrEqual,NotEqual,Count,Invalid",0],
+["gamedataAIDifficulty",2,0,"Easy,Hard,Story,VeryHard,Count,Invalid",0],
+["gamedataAIDirectorEntryStartType",2,0,"Default,DespawnAllEnemies,DespawnExcessedEnemies,WaitUntilNoEnemies,WaitUntilSameOrLessAmountOfEnemies,Count,Invalid",0],
+["gamedataAIExposureMethodType",2,0,"BlindFire,Lean,StepOut,Count,Invalid",0],
+["gamedataAIRingType",2,0,"Approach,Close,Default,Defend,Extreme,Far,LatestActive,Medium,Melee,Support,Undefined,Count,Invalid",0],
+["gamedataAIRole",2,0,"Follower,Patrol,Count,Invalid",0],
+["gamedataAISmartCompositeType",2,0,"Selector,SelectorWithMemory,SelectorWithSmartMemory,Sequence,SequenceWithMemory,SequenceWithSmartMemory,Count,Invalid",0],
+["gamedataAISquadType",2,0,"Attitude,Community,Global,Security,Unknown,Count,Invalid",0],
+["gamedataAITacticType",2,0,"Assault,Defend,Flank,Medivac,Panic,Regroup,Retreat,Snipe,Suppress,Count,Invalid",0],
+["gamedataAIThreatPersistenceSource",2,0,"AddThreat,CatchUp,CommandAimWithWeapon,CommandForceShoot,CommandInjectCombatTarget,CommandInjectThreat,CommandMeleeAttack,CommandShoot,CommandThrowGrenade,Default,QuickhackUpload,SetNewCombatTarget,TrackedBySecuritySystemAgent,Count,Invalid",0],
+["gamedataAITicketType",2,0,"AndroidMelee,BackUp,BattleCry,Block,CallOff,CatchUp,CatchUpToMeleePlayerOnHard,CatchUpToMeleePlayerOnVeryHard,Charge,CloseRing,CloseRing1stFilter,CloseRing2ndFilter,Crouch,DefaultRing,Dodge,Equip,EquipMelee,ExtremeRing,ExtremeRing1stFilter,ExtremeRing2ndFilter,FarRing,FarRing1stFilter,FarRing2ndFilter,GoToCover,GrenadeThrow,GrenadeThrow_Hard,GrenadeThrow_VeryHard,GroupReaction,Investigate,MediumRing,MediumRing1stFilter,MediumRing2ndFilter,Melee,MeleeApproach,MeleeRing,MeleeRing1stFilter,MeleeRing2ndFilter,MeleeSupport,OpticalCamo_Hard,OpticalCamo_VeryHard,Peek,QuickMelee,Quickhack,Quickhack_Hard,Quickhack_VeryHard,Reload,Reprimand,Search,Shoot,SimpleCombat,SimpleCombatMovement,SmokeGrenadeThrow,Strafe,StrafeEvade,Sync,TakeCover,Takedown,Taunt,TauntBackground,Count,Invalid",0],
+["gamedataAchievement",2,0,"AllThePresidentsMen,Bladerunner,BornToBeWild,Breathtaking,BushidoAndChill,Cyberjunkie,Denied,DirtyWork,DogtownLaw,EasyComeEasyGo,FollowingTheRiver,Fortuneteller,Gearhead,GetMeThereScottie,GunKata,Gunslinger,HandyMan,HydraIsDead,IAmMaxTac,IHateSpider,KingOfTheCups,KingOfThePentacles,KingOfTheSwords,KingOfTheWands,Kingmaker,LikeFatherLikeSon,LittleTokyo,MasterRunner,MaxPain,MustBeTheRats,NeverFadeAway,NoMansLand,NotTheMobile,QueenOfTheHighway,RelicMaster,Roleplayer,Specialist,Temperance,ThatIsSoHardForTheKnees,TheDevil,TheFool,TheHermit,TheHightPriestess,TheLovers,TheStar,TheSun,TheTower,TheWheelOfFortune,TheWorld,ThisIsPacifica,TradeUnion,TrueSoldier,TrueWarrior,TwoHeadsOneBullet,UnderPressure,VForVendetta,YipMan,YouKnowWhoIAm,Count,Invalid",0],
+["gamedataAffiliation",2,0,"AfterlifeMercs,Aldecaldos,Animals,Arasaka,Barghest,Biotechnica,CityCouncil,Civilian,Classified,KangTao,Maelstrom,MaelstromAndroid,Militech,NCPD,NCPrison,NUSA,NetWatch,News54,OA,REDACTED,RecordingAgency,SSI,Scavengers,ScavengersAndroid,SixthStreet,SixthStreetAndroid,SouthCalifornia,TheMox,TraumaTeam,TygerClaws,Unaffiliated,UnaffiliatedCorpo,Unknown,Valentinos,VoodooBoys,Wraiths,WraithsAndroid,Wraiths_Former,Zetatech,corpbud,crimson_harvest,growl,highriders,private_press,Count,Invalid",0],
+["gamedataAimAssistType",2,0,"BreachTarget,ChestTarget,DriverCombat,HeadTarget,LegTarget,MechanicalTarget,Melee,None,QuickHack,Scanning,Shooting,ShootingLimbCyber,WeakSpotTarget,Count,Invalid",0],
+["gamedataArchetypeType",2,0,"AndroidMeleeT1,AndroidMeleeT2,AndroidRangedT2,FastMeleeT2,FastMeleeT3,FastRangedT2,FastRangedT3,FastShotgunnerT2,FastShotgunnerT3,FastSniperT3,FriendlyGenericRangedT3,GenericMeleeT1,GenericMeleeT2,GenericRangedT1,GenericRangedT2,GenericRangedT3,HeavyMeleeT2,HeavyMeleeT3,HeavyRangedT2,HeavyRangedT3,NetrunnerT1,NetrunnerT2,NetrunnerT3,ShotgunnerT2,ShotgunnerT3,SniperT2,TechieT2,TechieT3,Count,Invalid",0],
+["gamedataAttackSubtype",2,0,"BlockAttack,BodySlamAttack,ComboAttack,CrouchAttack,DeflectAttack,EquipAttack,FinalAttack,JumpAttack,SafeAttack,SprintAttack,SpyTreeMeleewareAttack,ThrowAttack,Count,Invalid",0],
+["gamedataAttackType",2,0,"ChargedWhipAttack,Direct,Effect,Explosion,ForceKill,GuardBreak,Hack,Melee,PressureWave,QuickMelee,Ranged,Reflect,StrongMelee,Thrown,WhipAttack,Count,Invalid",0],
+["gamedataAttributeDataType",2,0,"BodyAttributeData,CoolAttributeData,EspionageAttributeData,IntelligenceAttributeData,ReflexesAttributeData,TechnicalAbilityAttributeData,Count,Invalid",0],
+["gamedataBuildType",2,0,"Avg_10_Int_Netrunner,Body40,CherryHybrid30,CherryHybrid50,CorporateStarting,E32019NetrunnerPhase1,E32019StrongSoloPhase1,EP1_Standalone_Corpo_MA_StartingBuild,EP1_Standalone_Corpo_WA_StartingBuild,EP1_Standalone_Nomad_MA_StartingBuild,EP1_Standalone_Nomad_WA_StartingBuild,EP1_Standalone_StartingBuild,EP1_Standalone_Street_MA_StartingBuild,EP1_Standalone_Street_WA_StartingBuild,FunctionalTestsProgressionBuildTest,FunctionalTestsStartingBuild,GYMcclBuild,GymSmoketestMaxedBuild,HandsOnStarting,Hard_20_Body,Hard_20_Intelligence,Hard_20_Reflex,Hard_30_BodyTech,Hard_30_IntBody,Hard_30_Reflex,JohnnyQ101,JohnnyQ108,JohnnyQ204,KurtMQ301Delivery,KurtMQ301Initiation,MaxSkillsAllWeapons,MaxStealthHacker,NomadStarting,Normal_20_Melee,Normal_20_Netrunner,Normal_20_Ranged,Reflex40,SmartRunner40,StartingBuild,Story_15,Story_25,Story_5,Str_10_Tank,Str_30_Cool_Assassin,Str_5_Tank,StreetKidStarting,UIStressTest,VHard_50_BodyCool,VHard_50_CoolRef,VHard_50_DualWield_SemiAuto,VHard_50_IntRef,VHard_50_IntTech,VHard_50_RefBody,VHard_50_RefTech,VHard_50_TechCool,Weak_10,Weak_20_Cool,Weak_30,CpoAssassinBuild,CpoDefaultBuild,CpoNetrunnerBuild,CpoSoloBuild,CpoTechieBuild,Count,Invalid",0],
+["gamedataCharacterRandomizationCategory",2,0,"Body,Eyebrows,Eyes,Face,FaceModification,FacialHair,Hair,Makeup,Nails,Scars,Skin,Tattoos,Count,Invalid",0],
+["gamedataChargeStep",2,0,"Idle,Charging,Charged,Overcharging,Discharging",0],
+["gamedataCheckType",2,0,"Category,Evolution,Exist,FullyModded,None,Record,Tag,Type,Count,Invalid",0],
+["gamedataChoiceCaptionPartType",2,0,"Blueline,Icon,QuickhackCost,Tag,Text,Count,Invalid",0],
+["gamedataCompanionDistancePreset",2,0,"Close,Far,Medium,VeryFar,Count,Invalid",0],
+["gamedataComputerUIStyle",2,0,"DarkBlue,LightBlue,Orange,Count,Invalid",0],
+["gamedataConsumableBaseName",2,0,"Alcohol,BonesMcCoy70,CarryCapacityBooster,Drinkable,Edible,FirstAidWhiff,HealthBooster,MemoryBooster,OxyBooster,StaminaBooster,Count,Invalid",0],
+["gamedataConsumableType",2,0,"Drug,Medical,Count,Invalid",0],
+["gamedataContainerType",2,0,"AmmoCase,Body,ClothingContainer,ComponentContainer,ConsumableContainer,GadgetCase,Misc,QuestContainer,Safe,ShardCaseContainer,ValuableCrate,WeaponContainer,Count,Invalid",0],
+["gamedataDamageType",2,0,"Chemical,Electric,Physical,Thermal,Count,Invalid",0],
+["gamedataDataNodeType",2,0,"File,Group,Variable,Value,SimpleValue,ComplexValue",0],
+["gamedataDefenseMode",2,0,"DefendAll,DefendMelee,DefendRanged,NoDefend,Count,Invalid",0],
+["gamedataDevelopmentPointType",2,0,"Attribute,Espionage,Primary,Secondary,Count,Invalid",0],
+["gamedataDeviceHackCategory",2,0,"ControlHack,CovertHack,DamageHack,VehicleHack,Count,Invalid",0],
+["gamedataDeviceHackTier",2,0,"Tier1DeviceHack,Tier2DeviceHack,Tier3DeviceHack,Tier4DeviceHack,Tier5DeviceHack,Count,Invalid",0],
+["gamedataDistrict",2,0,"ArasakaWaterfront,ArasakaWaterfront_AbandonedWarehouse,ArasakaWaterfront_KonpekiPlaza,Arroyo,Arroyo_Arasaka_Warehouse,Arroyo_ClairesGarage,Arroyo_CytechFactory,Arroyo_Kendachi,Arroyo_KenmoreCafe,Arroyo_LasPalapas,Arroyo_Red_Dirt,Arroyo_TireEmpire,Badlands,Badlands_BiotechnicaFlats,Badlands_DryCreek,Badlands_JacksonPlains,Badlands_LagunaBend,Badlands_LasPalapas,Badlands_NorthSunriseOilField,Badlands_RattlesnakeCreek,Badlands_RedPeaks,Badlands_RockyRidge,Badlands_SantaClara,Badlands_SierraSonora,Badlands_SoCalBorderCrossing,Badlands_Spaceport,Badlands_VasquezPass,Badlands_Yucca,Badlands_YuccaGarage,Badlands_YuccaRadioTower,CharterHill,CharterHill_AuCabanon,CharterHill_PowerPlant,CityCenter,Coastview,Coastview_BattysHotel,Coastview_ButcherShop,Coastview_GrandImperialMall,Coastview_RundownApartment,Coastview_VDBChapel,Coastview_VDBMaglev,Coastview_q110Cyberspace,CorpoPlaza,CorpoPlaza_Apartment,CorpoPlaza_ArasakaTowerAtrium,CorpoPlaza_ArasakaTowerCEOFloor,CorpoPlaza_ArasakaTowerJenkins,CorpoPlaza_ArasakaTowerJungle,CorpoPlaza_ArasakaTowerLobby,CorpoPlaza_ArasakaTowerNest,CorpoPlaza_ArasakaTowerSaburoOffice,CorpoPlaza_ArasakaTowerUnlistedFloors,CorpoPlaza_ArasakaTowerUpperAtrium,CorpoPlaza_q201Cyberspace,Dogtown,Dogtown_Akebono,Dogtown_Brooklyn,Dogtown_CapitanCaliente,Dogtown_Cynosure,Dogtown_Expo,Dogtown_Hideout,Dogtown_Worldmap_Sub,Downtown,Downtown_Jinguji,Downtown_TheHammer,Glen,Glen_Apartment,Glen_Embers,Glen_MusicStore,Glen_NCPDLab,Glen_WichedTires,Heywood,JapanTown,JapanTown_Apartment,JapanTown_Clouds,JapanTown_DarkMatter,JapanTown_Fingers,JapanTown_FourthWallBdStudio,JapanTown_HiromisApartment,JapanTown_MegabuildingH8,JapanTown_VR_Tutorial,JapanTown_Wakakos_Pachinko_Parlor,Kabuki,Kabuki_JudysApartment,Kabuki_LizziesBar,Kabuki_NoTellMotel,LagunaBend_LakeHut,Langley_Clinic,LittleChina,LittleChina_Afterlife,LittleChina_MistysShop,LittleChina_Q101Cyberspace,LittleChina_RiotClub,LittleChina_TomsDiner,LittleChina_VApartment,LittleChina_VictorsClinic,MorroRock,MorroRock_NCX,NorthBadlands,NorthOaks,NorthOaks_Arasaka_Estate,NorthOaks_Columbarium,NorthOaks_Denny_Estate,NorthOaks_Kerry_Estate,Northside,Northside_All_Foods,Northside_Apartment,Northside_CleanCut,Northside_Totentaz,Northside_WNS,Pacifica,RanchoCoronado,RanchoCoronado_Caliente,RanchoCoronado_GunORama,RanchoCoronado_Piez,RanchoCoronado_Softsys,RanchoCoronado_Stylishly,SantoDomingo,SouthBadlands,SouthBadlands_EdgewoodFarm,SouthBadlands_PoppyFarm,SouthBadlands_TrailerPark,SouthBadlands_q201SpaceStation,VistaDelRey,Vista_del_Rey_Delamain,Vista_del_Rey_LaCatrina,Vista_del_rey_Abandoned_Apartment_Building,Vista_del_rey_ElCoyoteCojo,Watson,Wellsprings,WestWindEstate,Westbrook,Count,Invalid",0],
+["gamedataDriverCombatType",2,0,"CrystalDome,Disabled,Doors,MountedWeapons,Standard,Count,Invalid",0],
+["gamedataEffectorTimeDilationDriver",2,0,"Source,Target,World,Count,Invalid",0],
+["gamedataEquipmentArea",2,0,"AbilityCW,ArmsCW,ArmsCWStyle,BaseFists,BotCPU,BotChassisModule,BotMainModule,BotSoftware,CardiovascularSystemCW,Consumable,CyberwareWheel,EyesCW,Face,FaceCW,Feet,FrontalCortexCW,Gadget,HandsCW,Head,ImmuneSystemCW,InnerChest,IntegumentarySystemCW,LeftArm,Legs,LegsCW,MusculoskeletalSystemCW,NervousSystemCW,OuterChest,Outfit,PersonalLink,PlayerTattoo,Quest,QuickSlot,QuickWheel,RightArm,SilverhandArm,Splinter,SystemReplacementCW,UnderwearBottom,UnderwearTop,VDefaultHandgun,Weapon,WeaponHeavy,WeaponLeft,WeaponWheel,Count,Invalid",0],
+["gamedataEthnicity",2,0,"African,AfricanAmerican,AmericanEnglish,Arabic,Brasilian,BritishEnglish,Caribbean,Chinese,Default,Indian,Japanese,Mexican,NativeAmerican,Russian,Count,Invalid",0],
+["gamedataFxAction",2,0,"EnterCharge,EnterDischarge,EnterLowAmmo,EnterNoAmmo,EnterOverheat,EnterReload,ExitCharge,ExitDischarge,ExitLowAmmo,ExitNoAmmo,ExitOverheat,ExitReload,ExitShoot,MeleeBlock,MeleeHit,MuzzleBrakeShoot,Shoot,SilencedShoot,Count,Invalid",0],
+["gamedataFxActionType",2,0,"BreakLoop,Kill,Start,Count,Invalid",0],
+["gamedataGender",2,0,"Default,Female,Male,Count,Invalid",0],
+["gamedataGrenadeDeliveryMethodType",2,0,"Homing,Regular,Sticky,Count,Invalid",0],
+["gamedataGroupNodeGroupVariableDeriveInfo",0,0,"FullyDerived,TypeDerived,ValueChanged,NotDerived",0],
+["gamedataGroupNodeInheritanceState",2,0,"Unresolved,Resolving,Resolved",0],
+["gamedataHackCategory",2,0,"BreachingHack,ControlHack,CovertHack,DamageHack,DeviceHack,NotAHack,UltimateHack,VehicleHack,Count,Invalid",0],
+["gamedataHitPrereqConditionType",2,0,"AgentMoving,AmmoState,AttackSubType,AttackTag,AttackType,BodyPart,ConsecutiveHits,DamageOverTimeType,DamageType,DismembermentTriggered,DistanceCovered,EffectNamePresent,HitFlag,HitIsQuickhackPresentInQueue,InstigatorType,OR,ReactionPreset,SameTarget,SelfHit,SourceType,Stat,StatComparison,StatPool,StatPoolComparison,StatusEffectPresent,TargetBreachCanGetKilledByDamage,TargetCanGetKilledByDamage,TargetIsCrowd,TargetKilled,TargetNPCRarity,TargetNPCType,TargetType,TriggerMode,WeaponEvolution,WeaponHasTag,WeaponItemType,WeaponSlot,WeaponSource,WeaponSourceHasModWithTag,WeaponType,WoundedTriggered,Count,Invalid",0],
+["gamedataImprovementRelation",2,0,"Direct,Inverse,None,Count,Invalid",0],
+["gamedataIsHackable",2,0,"Always,Dynamic,Never,Count,Invalid",0],
+["gamedataItemCategory",2,0,"Clothing,Consumable,Cyberware,Gadget,General,Part,Weapon,WeaponMod,Count,Invalid",0],
+["gamedataItemStructure",2,0,"BlueprintStackable,Stackable,Unique,Count,Invalid",0],
+["gamedataItemType",2,0,"Clo_Face,Clo_Feet,Clo_Head,Clo_InnerChest,Clo_Legs,Clo_OuterChest,Clo_Outfit,Con_Ammo,Con_Edible,Con_Inhaler,Con_Injector,Con_LongLasting,Con_Skillbook,Cyb_Ability,Cyb_HealingAbility,Cyb_Launcher,Cyb_MantisBlades,Cyb_NanoWires,Cyb_StrongArms,Cyberware,CyberwareStatsShard,CyberwareStyle,CyberwareUpgradeShard,Fla_Launcher,Fla_Rifle,Fla_Shock,Fla_Support,Gad_Grenade,Gen_CraftingMaterial,Gen_DataBank,Gen_Jewellery,Gen_Junk,Gen_Keycard,Gen_Misc,Gen_MoneyShard,Gen_Readable,Gen_Tarot,GrenadeDelivery,Grenade_Core,Prt_AR_SMG_LMGMod,Prt_BladeMod,Prt_BluntMod,Prt_BootsFabricEnhancer,Prt_Capacitor,Prt_FabricEnhancer,Prt_FaceFabricEnhancer,Prt_Fragment,Prt_HandgunMod,Prt_HandgunMuzzle,Prt_HeadFabricEnhancer,Prt_LongScope,Prt_Magazine,Prt_MeleeMod,Prt_Mod,Prt_Muzzle,Prt_OuterTorsoFabricEnhancer,Prt_PantsFabricEnhancer,Prt_PowerMod,Prt_PowerSniperScope,Prt_Precision_Sniper_RifleMod,Prt_Program,Prt_RangedMod,Prt_Receiver,Prt_RifleMuzzle,Prt_Scope,Prt_ScopeRail,Prt_ShortScope,Prt_ShotgunMod,Prt_SmartMod,Prt_Stock,Prt_TargetingSystem,Prt_TechMod,Prt_TechSniperScope,Prt_ThrowableMod,Prt_TorsoFabricEnhancer,VendorToken,Wea_AssaultRifle,Wea_Axe,Wea_Chainsword,Wea_Fists,Wea_GrenadeLauncher,Wea_Hammer,Wea_Handgun,Wea_HeavyMachineGun,Wea_Katana,Wea_Knife,Wea_LightMachineGun,Wea_LongBlade,Wea_Machete,Wea_Melee,Wea_OneHandedClub,Wea_PrecisionRifle,Wea_Revolver,Wea_Rifle,Wea_ShortBlade,Wea_Shotgun,Wea_ShotgunDual,Wea_SniperRifle,Wea_SubmachineGun,Wea_Sword,Wea_TwoHandedClub,Wea_VehicleMissileLauncher,Wea_VehiclePowerWeapon,Count,Invalid",0],
+["gamedataLifePath",2,0,"Corporate,Nomad,StreetKid,Count,Invalid",0],
+["gamedataLocomotionMode",2,0,"Moving,Static,Count,Invalid",0],
+["gamedataMappinPhase",2,0,"CompletedPhase,DefaultPhase,DiscoveredPhase,UndiscoveredPhase,Count,Invalid",0],
+["gamedataMappinVariant",2,0,"ActionDealDamageVariant,ActionFastSoloVariant,ActionGenericInteractionVariant,ActionNetrunnerAccessPointVariant,ActionNetrunnerVariant,ActionScanVariant,ActionSoloVariant,ActionTechieVariant,AimVariant,AllowVariant,ApartmentVariant,ArrowVariant,BackOutVariant,BountyHuntVariant,CallVariant,ChangeToFriendlyVariant,ClientInDistressVariant,ConversationVariant,ConvoyVariant,CoolVariant,CourierVariant,CustomPositionVariant,CyberspaceNPC,CyberspaceObject,DefaultInteractionVariant,DefaultQuestVariant,DefaultVariant,DistractVariant,DropboxVariant,DynamicEventVariant,EffectAlarmVariant,EffectControlNetworkVariant,EffectControlOtherDeviceVariant,EffectControlSelfVariant,EffectCutPowerVariant,EffectDistractVariant,EffectDropPointVariant,EffectExplodeLethalVariant,EffectExplodeNonLethalVariant,EffectFallVariant,EffectGrantInformationVariant,EffectHideBodyVariant,EffectLootVariant,EffectOpenPathVariant,EffectPushVariant,EffectServicePointVariant,EffectShootVariant,EffectSpreadGasVariant,EffectStoreItemsVariant,ExclamationMarkVariant,FailedCrossingVariant,FastTravelVariant,FixerVariant,FocusClueVariant,GPSForcedPathVariant,GPSPortalVariant,GangWatchVariant,GenericRoleVariant,GetInVariant,GetUpVariant,GrenadeVariant,GunSuicideVariant,HandVariant,HazardWarningVariant,HiddenStashVariant,HitVariant,HuntForPsychoVariant,ImportantInteractionVariant,InvalidVariant,JackInVariant,JamWeaponVariant,LifepathCorpoVariant,LifepathNomadVariant,LifepathStreetKidVariant,LootVariant,MinorActivityVariant,NPCVariant,NetrunnerAccessPointVariant,NetrunnerSoloTechieVariant,NetrunnerSoloVariant,NetrunnerTechieVariant,NetrunnerVariant,NonLethalTakedownVariant,OffVariant,OpenVendorVariant,OutpostVariant,PhoneCallVariant,QuestGiverVariant,QuestionMarkVariant,QuickHackVariant,ReflexesVariant,ResourceVariant,RetrievingVariant,SOSsignalVariant,SabotageVariant,ServicePointBarVariant,ServicePointClothesVariant,ServicePointCyberwareVariant,ServicePointDropPointVariant,ServicePointFoodVariant,ServicePointGunsVariant,ServicePointJunkVariant,ServicePointMedsVariant,ServicePointMeleeTrainerVariant,ServicePointNetTrainerVariant,ServicePointProstituteVariant,ServicePointRipperdocVariant,ServicePointTechVariant,SitVariant,SmugglersDenVariant,SoloTechieVariant,SoloVariant,SpeechVariant,TakeControlVariant,TakeDownVariant,TarotVariant,TechieVariant,ThieveryVariant,UseVariant,VehicleVariant,WanderingMerchantVariant,Zzz01_CarForPurchaseVariant,Zzz02_MotorcycleForPurchaseVariant,Zzz03_MotorcycleVariant,Zzz04_PreventionVehicleVariant,Zzz05_ApartmentToPurchaseVariant,Zzz06_NCPDGigVariant,Zzz07_PlayerStashVariant,Zzz08_WardrobeVariant,Zzz09_CourierSandboxActivityVariant,Zzz10_RemoteControlDrivingVariant,Zzz11_RoadBlockadeVariant,Zzz12_QuickHackQueueVariant,Zzz12_WorldEncounterVariant,Zzz13_DogtownGateVariant,Zzz14_ServicePointBlackMarketVariant,Zzz15_QuickHackDurationVariant,Zzz16_RelicDeviceBasicVariant,Zzz16_RelicDeviceSpecialVariant,Zzz17_NCARTVariant,Zzz18_RacingVariant,Zzz19_DelamainTaxiVariant,Zzz20_DelamainTaxiDestinationVariant,Zzz21_ServicePointGlamdocVariant,Zzz22_CityTourLandmark,CPO_PingDoorVariant,CPO_PingGoHereVariant,CPO_PingLootVariant,CPO_RemotePlayerVariant,Count,Invalid",0],
+["gamedataMeleeAttackDirection",2,0,"Center,DownToUp,LeftDownToRightUp,LeftToRight,LeftUpToRightDown,RightDownToLeftUp,RightToLeft,RightUpToLeftDown,UpToDown,Count,Invalid",0],
+["gamedataMetaQuest",2,0,"MetaQuest1,MetaQuest2,MetaQuest3,Count,Invalid",0],
+["gamedataMinigameActionType",2,0,"AccessPoint,Both,Device,NPC,Count,Invalid",0],
+["gamedataMinigameCategory",2,0,"CameraAccess,CyberwareAccess,DataAccess,DefenseSystemAccess,NeuralAccess,SecurityAccess,Trojan,TurretAccess,WeaponAccess,Count,Invalid",0],
+["gamedataMinigameTrapType",2,0,"Both,Device,NPC,Count,Invalid",0],
+["gamedataMovementType",2,0,"Run,Sprint,Strafe,Walk,Count,Invalid",0],
+["gamedataNPCBehaviorState",2,0,"State1,State2,State3,State4,State5,Count,Invalid",0],
+["gamedataNPCHighLevelState",2,0,"Alerted,Any,Combat,Dead,Fear,Relaxed,Stealth,Unconscious,Wounded,Count,Invalid",0],
+["gamedataNPCQuestAffiliation",2,0,"General,MainQuest,MinorActivity,MinorQuest,SideQuest,StreetStory,Count,Invalid",0],
+["gamedataNPCRarity",2,0,"Boss,Elite,MaxTac,Normal,Officer,Rare,Trash,Weak,Count,Invalid",0],
+["gamedataNPCStanceState",2,0,"Any,Cover,Crouch,Stand,Swim,Vehicle,VehicleWindow,Count,Invalid",0],
+["gamedataNPCType",2,0,"Android,Any,Cerberus,Chimera,Device,Drone,Human,Mech,Spiderbot,Count,Invalid",0],
+["gamedataNPCUpperBodyState",2,0,"Aim,Any,Attack,ChargedAttack,Defend,Equip,Normal,Parry,Reload,Shoot,Taunt,Count,Invalid",0],
+["gamedataNewPerkCategoryType",2,0,"MasterNewPerkCategory,MilestoneNewPerkCategory,SimpleNewPerkCategory,Count,Invalid",0],
+["gamedataNewPerkSlotType",2,0,"Central_Milestone_1,Central_Milestone_2,Central_Milestone_3,Central_Perk_1_1,Central_Perk_1_2,Central_Perk_1_3,Central_Perk_1_4,Central_Perk_2_1,Central_Perk_2_2,Central_Perk_2_3,Central_Perk_2_4,Central_Perk_3_1,Central_Perk_3_2,Central_Perk_3_3,Central_Perk_3_4,Espionage_Main_Perk_1,Espionage_Main_Perk_1_Side_1,Espionage_Main_Perk_1_Side_2,Espionage_Main_Perk_1_Side_3,Espionage_Main_Perk_1_Side_4,Espionage_Main_Perk_2,Espionage_Main_Perk_2_Side_1,Espionage_Main_Perk_3,Espionage_Main_Perk_3_Side_1,Inbetween_Left_2,Inbetween_Left_3,Inbetween_Right_2,Inbetween_Right_3,Left_Milestone_1,Left_Milestone_2,Left_Milestone_3,Left_Perk_1_1,Left_Perk_1_2,Left_Perk_1_3,Left_Perk_1_4,Left_Perk_2_1,Left_Perk_2_2,Left_Perk_2_3,Left_Perk_2_4,Left_Perk_3_1,Left_Perk_3_2,Left_Perk_3_3,Left_Perk_3_4,Master_Perk_1,Master_Perk_2,Master_Perk_3,Master_Perk_4,Master_Perk_5,Right_Milestone_1,Right_Milestone_2,Right_Milestone_3,Right_Perk_1_1,Right_Perk_1_2,Right_Perk_1_3,Right_Perk_1_4,Right_Perk_2_1,Right_Perk_2_2,Right_Perk_2_3,Right_Perk_2_4,Right_Perk_3_1,Right_Perk_3_2,Right_Perk_3_3,Right_Perk_3_4,Count,Invalid",0],
+["gamedataNewPerkTierType",2,0,"AdeptNewPerkTier,EspionageNewPerkTier,ExpertNewPerkTier,MasterNewPerkTier,NoviceNewPerkTier,Count,Invalid",0],
+["gamedataNewPerkType",2,0,"Body_Central_Milestone_1,Body_Central_Milestone_3,Body_Central_Perk_1_1,Body_Central_Perk_1_2,Body_Central_Perk_1_3,Body_Central_Perk_1_4,Body_Central_Perk_3_1,Body_Central_Perk_3_2,Body_Central_Perk_3_4,Body_Inbetween_Left_3,Body_Inbetween_Right_3,Body_Left_Milestone_2,Body_Left_Milestone_3,Body_Left_Perk_2_1,Body_Left_Perk_2_3,Body_Left_Perk_2_4,Body_Left_Perk_3_1,Body_Left_Perk_3_2,Body_Left_Perk_3_3,Body_Left_Perk_3_4,Body_Master_Perk_1,Body_Master_Perk_2,Body_Master_Perk_3,Body_Master_Perk_5,Body_Right_Milestone_1,Body_Right_Milestone_2,Body_Right_Milestone_3,Body_Right_Perk_2_1,Body_Right_Perk_2_2,Body_Right_Perk_2_3,Body_Right_Perk_2_4,Body_Right_Perk_3_1,Body_Right_Perk_3_2,Cool_Central_Milestone_1,Cool_Central_Milestone_2,Cool_Central_Milestone_3,Cool_Central_Perk_1_1,Cool_Central_Perk_1_2,Cool_Central_Perk_1_4,Cool_Central_Perk_2_1,Cool_Central_Perk_2_2,Cool_Central_Perk_2_3,Cool_Central_Perk_2_4,Cool_Central_Perk_3_1,Cool_Central_Perk_3_2,Cool_Central_Perk_3_4,Cool_Inbetween_Left_2,Cool_Inbetween_Left_3,Cool_Inbetween_Right_3,Cool_Left_Milestone_1,Cool_Left_Milestone_2,Cool_Left_Milestone_3,Cool_Left_Perk_2_1,Cool_Left_Perk_2_2,Cool_Left_Perk_2_3,Cool_Left_Perk_2_4,Cool_Left_Perk_3_1,Cool_Left_Perk_3_2,Cool_Left_Perk_3_3,Cool_Left_Perk_3_4,Cool_Master_Perk_1,Cool_Master_Perk_2,Cool_Master_Perk_4,Cool_Right_Milestone_1,Cool_Right_Milestone_2,Cool_Right_Milestone_3,Cool_Right_Perk_1_1,Cool_Right_Perk_1_2,Cool_Right_Perk_2_1,Cool_Right_Perk_2_2,Cool_Right_Perk_2_3,Cool_Right_Perk_2_4,Cool_Right_Perk_3_1,Cool_Right_Perk_3_2,Cool_Right_Perk_3_3,Cool_Right_Perk_3_4,Espionage_Central_Milestone_1,Espionage_Central_Perk_1_1,Espionage_Central_Perk_1_2,Espionage_Central_Perk_1_3,Espionage_Central_Perk_1_4,Espionage_Left_Milestone_Perk,Espionage_Left_Perk_1_2,Espionage_Right_Milestone_1,Espionage_Right_Perk_1_1,Intelligence_Central_Milestone_1,Intelligence_Central_Milestone_2,Intelligence_Central_Milestone_3,Intelligence_Central_Perk_1_1,Intelligence_Central_Perk_1_2,Intelligence_Central_Perk_1_3,Intelligence_Central_Perk_2_1,Intelligence_Central_Perk_2_2,Intelligence_Central_Perk_2_3,Intelligence_Central_Perk_2_4,Intelligence_Central_Perk_3_1,Intelligence_Central_Perk_3_2,Intelligence_Central_Perk_3_3,Intelligence_Inbetween_Left_2,Intelligence_Inbetween_Left_3,Intelligence_Inbetween_Right_2,Intelligence_Left_Milestone_1,Intelligence_Left_Milestone_2,Intelligence_Left_Milestone_3,Intelligence_Left_Perk_1_1,Intelligence_Left_Perk_1_2,Intelligence_Left_Perk_2_1,Intelligence_Left_Perk_2_2,Intelligence_Left_Perk_2_3,Intelligence_Left_Perk_2_4,Intelligence_Left_Perk_3_1,Intelligence_Left_Perk_3_2,Intelligence_Left_Perk_3_4,Intelligence_Master_Perk_1,Intelligence_Master_Perk_3,Intelligence_Master_Perk_4,Intelligence_Right_Milestone_1,Intelligence_Right_Milestone_2,Intelligence_Right_Milestone_3,Intelligence_Right_Perk_2_1,Intelligence_Right_Perk_2_2,Intelligence_Right_Perk_3_1,Intelligence_Right_Perk_3_2,Reflexes_Central_Milestone_1,Reflexes_Central_Milestone_2,Reflexes_Central_Milestone_3,Reflexes_Central_Perk_1_1,Reflexes_Central_Perk_1_2,Reflexes_Central_Perk_1_3,Reflexes_Central_Perk_1_4,Reflexes_Central_Perk_2_1,Reflexes_Central_Perk_2_2,Reflexes_Central_Perk_2_3,Reflexes_Central_Perk_2_4,Reflexes_Central_Perk_3_2,Reflexes_Central_Perk_3_3,Reflexes_Inbetween_Left_3,Reflexes_Inbetween_Right_2,Reflexes_Left_Milestone_1,Reflexes_Left_Milestone_2,Reflexes_Left_Milestone_3,Reflexes_Left_Perk_2_2,Reflexes_Left_Perk_2_3,Reflexes_Left_Perk_2_4,Reflexes_Left_Perk_3_1,Reflexes_Left_Perk_3_2,Reflexes_Left_Perk_3_3,Reflexes_Left_Perk_3_4,Reflexes_Master_Perk_1,Reflexes_Master_Perk_2,Reflexes_Master_Perk_3,Reflexes_Master_Perk_5,Reflexes_Right_Milestone_2,Reflexes_Right_Milestone_3,Reflexes_Right_Perk_2_1,Reflexes_Right_Perk_2_2,Reflexes_Right_Perk_2_3,Reflexes_Right_Perk_3_1,Reflexes_Right_Perk_3_3,Reflexes_Right_Perk_3_4,Tech_Central_Milestone_2,Tech_Central_Milestone_3,Tech_Central_Perk_2_1,Tech_Central_Perk_2_2,Tech_Central_Perk_2_3,Tech_Central_Perk_2_4,Tech_Central_Perk_3_1,Tech_Central_Perk_3_2,Tech_Central_Perk_3_3,Tech_Central_Perk_3_4,Tech_Inbetween_Left_3,Tech_Inbetween_Right_2,Tech_Left_Milestone_1,Tech_Left_Milestone_2,Tech_Left_Milestone_3,Tech_Left_Perk_1_1,Tech_Left_Perk_1_2,Tech_Left_Perk_2_1,Tech_Left_Perk_2_2,Tech_Left_Perk_2_3,Tech_Left_Perk_2_4,Tech_Left_Perk_3_01,Tech_Left_Perk_3_2,Tech_Left_Perk_3_3,Tech_Left_Perk_3_4,Tech_Master_Perk_2,Tech_Master_Perk_3,Tech_Master_Perk_5,Tech_Right_Milestone_1,Tech_Right_Milestone_3,Tech_Right_Perk_3_1,Tech_Right_Perk_3_2,Tech_Right_Perk_3_3,Tech_Right_Perk_3_4,Count,Invalid",0],
+["gamedataObjectActionReference",2,0,"Instigator,Source,Target,Count,Invalid",0],
+["gamedataObjectActionType",2,0,"DeviceQuickHack,Direct,Item,MinigameUpload,Payment,PuppetQuickHack,Remote,VehicleQuickHack,Count,Invalid",0],
+["gamedataOutput",2,0,"AskToFollowOrder,AskToHolster,BackOff,BodyInvestigate,Bump,CallGuard,CallPolice,DeviceInvestigate,Dodge,DodgeToSide,FearInPlace,Flee,Ignore,Intruder,Investigate,LookAt,Panic,PlayerCall,ProjectileInvestigate,Reprimand,SquadCall,Surrender,TurnAt,WalkAway,Count,Invalid",0],
+["gamedataParentAttachmentType",2,0,"Animated,Skinned,Slot,Count,Invalid",0],
+["gamedataPerkArea",2,0,"Assault_Area_01,Assault_Area_02,Assault_Area_03,Assault_Area_04,Assault_Area_05,Assault_Area_06,Assault_Area_07,Assault_Area_08,Assault_Area_09,Assault_Area_10,Athletics_Area_01,Athletics_Area_02,Athletics_Area_03,Athletics_Area_04,Athletics_Area_05,Athletics_Area_06,Athletics_Area_07,Athletics_Area_08,Athletics_Area_09,Athletics_Area_10,Brawling_Area_01,Brawling_Area_02,Brawling_Area_03,Brawling_Area_04,Brawling_Area_05,Brawling_Area_06,Brawling_Area_07,Brawling_Area_08,ColdBlood_Area_01,ColdBlood_Area_02,ColdBlood_Area_03,ColdBlood_Area_04,ColdBlood_Area_05,ColdBlood_Area_06,ColdBlood_Area_07,ColdBlood_Area_08,ColdBlood_Area_09,ColdBlood_Area_10,CombatHacking_Area_01,CombatHacking_Area_02,CombatHacking_Area_03,CombatHacking_Area_04,CombatHacking_Area_05,CombatHacking_Area_06,CombatHacking_Area_07,CombatHacking_Area_08,CombatHacking_Area_09,CombatHacking_Area_10,Crafting_Area_01,Crafting_Area_02,Crafting_Area_03,Crafting_Area_04,Crafting_Area_05,Crafting_Area_06,Crafting_Area_07,Crafting_Area_08,Crafting_Area_09,Crafting_Area_10,Demolition_Area_01,Demolition_Area_02,Demolition_Area_03,Demolition_Area_04,Demolition_Area_05,Demolition_Area_06,Demolition_Area_07,Demolition_Area_08,Demolition_Area_09,Demolition_Area_10,Engineering_Area_01,Engineering_Area_02,Engineering_Area_03,Engineering_Area_04,Engineering_Area_05,Engineering_Area_06,Engineering_Area_07,Engineering_Area_08,Engineering_Area_09,Engineering_Area_10,Gunslinger_Area_01,Gunslinger_Area_02,Gunslinger_Area_03,Gunslinger_Area_04,Gunslinger_Area_05,Gunslinger_Area_06,Gunslinger_Area_07,Gunslinger_Area_08,Gunslinger_Area_09,Gunslinger_Area_10,Hacking_Area_01,Hacking_Area_02,Hacking_Area_03,Hacking_Area_04,Hacking_Area_05,Hacking_Area_06,Hacking_Area_07,Hacking_Area_08,Hacking_Area_09,Hacking_Area_10,Kenjutsu_Area_01,Kenjutsu_Area_02,Kenjutsu_Area_03,Kenjutsu_Area_04,Kenjutsu_Area_05,Kenjutsu_Area_06,Kenjutsu_Area_07,Kenjutsu_Area_08,Stealth_Area_01,Stealth_Area_02,Stealth_Area_03,Stealth_Area_04,Stealth_Area_05,Stealth_Area_06,Stealth_Area_07,Stealth_Area_08,Stealth_Area_09,Stealth_Area_10,Count,Invalid",0],
+["gamedataPerkType",2,0,"Assault_Area_01_Perk_1,Assault_Area_01_Perk_2,Assault_Area_02_Perk_1,Assault_Area_02_Perk_2,Assault_Area_03_Perk_1,Assault_Area_03_Perk_2,Assault_Area_04_Perk_1,Assault_Area_04_Perk_2,Assault_Area_05_Perk_1,Assault_Area_05_Perk_2,Assault_Area_06_Perk_1,Assault_Area_06_Perk_2,Assault_Area_07_Perk_1,Assault_Area_07_Perk_2,Assault_Area_08_Perk_1,Assault_Area_08_Perk_2,Assault_Area_09_Perk_1,Assault_Area_09_Perk_2,Assault_Area_10_Perk_1,Athletics_Area_01_Perk_1,Athletics_Area_01_Perk_2,Athletics_Area_02_Perk_1,Athletics_Area_02_Perk_2,Athletics_Area_03_Perk_1,Athletics_Area_03_Perk_2,Athletics_Area_04_Perk_1,Athletics_Area_04_Perk_2,Athletics_Area_05_Perk_1,Athletics_Area_05_Perk_2,Athletics_Area_05_Perk_3,Athletics_Area_06_Perk_1,Athletics_Area_06_Perk_2,Athletics_Area_06_Perk_3,Athletics_Area_07_Perk_1,Athletics_Area_07_Perk_2,Athletics_Area_08_Perk_1,Athletics_Area_08_Perk_2,Athletics_Area_09_Perk_1,Athletics_Area_10_Perk_1,Athletics_Area_10_Perk_2,Brawling_Area_01_Perk_1,Brawling_Area_01_Perk_2,Brawling_Area_02_Perk_1,Brawling_Area_02_Perk_2,Brawling_Area_03_Perk_1,Brawling_Area_03_Perk_2,Brawling_Area_04_Perk_1,Brawling_Area_04_Perk_2,Brawling_Area_05_Perk_1,Brawling_Area_05_Perk_2,Brawling_Area_06_Perk_1,Brawling_Area_06_Perk_2,Brawling_Area_07_Perk_1,Brawling_Area_07_Perk_2,Brawling_Area_08_Perk_1,Brawling_Area_08_Perk_2,ColdBlood_Area_01_Perk_1,ColdBlood_Area_02_Perk_1,ColdBlood_Area_02_Perk_2,ColdBlood_Area_03_Perk_1,ColdBlood_Area_03_Perk_2,ColdBlood_Area_04_Perk_1,ColdBlood_Area_04_Perk_2,ColdBlood_Area_05_Perk_1,ColdBlood_Area_05_Perk_2,ColdBlood_Area_06_Perk_1,ColdBlood_Area_06_Perk_2,ColdBlood_Area_06_Perk_3,ColdBlood_Area_07_Perk_1,ColdBlood_Area_07_Perk_2,ColdBlood_Area_08_Perk_1,ColdBlood_Area_08_Perk_2,ColdBlood_Area_09_Perk_1,ColdBlood_Area_10_Perk_1,CombatHacking_Area_01_Perk_1,CombatHacking_Area_01_Perk_2,CombatHacking_Area_02_Perk_1,CombatHacking_Area_02_Perk_2,CombatHacking_Area_02_Perk_3,CombatHacking_Area_03_Perk_1,CombatHacking_Area_03_Perk_2,CombatHacking_Area_04_Perk_1,CombatHacking_Area_05_Perk_1,CombatHacking_Area_06_Perk_1,CombatHacking_Area_06_Perk_2,CombatHacking_Area_06_Perk_3,CombatHacking_Area_07_Perk_1,CombatHacking_Area_08_Perk_1,CombatHacking_Area_08_Perk_2,CombatHacking_Area_09_Perk_1,CombatHacking_Area_10_Perk_1,CombatHacking_Area_10_Perk_2,Crafting_Area_01_Perk_1,Crafting_Area_01_Perk_2,Crafting_Area_02_Perk_1,Crafting_Area_02_Perk_2,Crafting_Area_03_Perk_1,Crafting_Area_04_Perk_1,Crafting_Area_04_Perk_2,Crafting_Area_05_Perk_1,Crafting_Area_05_Perk_2,Crafting_Area_06_Perk_1,Crafting_Area_06_Perk_2,Crafting_Area_06_Perk_3,Crafting_Area_07_Perk_1,Crafting_Area_07_Perk_2,Crafting_Area_08_Perk_1,Crafting_Area_08_Perk_2,Crafting_Area_09_Perk_1,Crafting_Area_10_Perk_1,Demolition_Area_01_Perk_1,Demolition_Area_02_Perk_1,Demolition_Area_02_Perk_2,Demolition_Area_03_Perk_1,Demolition_Area_03_Perk_2,Demolition_Area_04_Perk_1,Demolition_Area_04_Perk_2,Demolition_Area_05_Perk_1,Demolition_Area_05_Perk_2,Demolition_Area_06_Perk_1,Demolition_Area_06_Perk_2,Demolition_Area_07_Perk_1,Demolition_Area_07_Perk_2,Demolition_Area_08_Perk_1,Demolition_Area_08_Perk_2,Demolition_Area_09_Perk_1,Demolition_Area_09_Perk_2,Demolition_Area_10_Perk_1,Demolition_Area_10_Perk_2,Engineering_Area_01_Perk_1,Engineering_Area_01_Perk_2,Engineering_Area_02_Perk_1,Engineering_Area_02_Perk_2,Engineering_Area_03_Perk_1,Engineering_Area_04_Perk_1,Engineering_Area_04_Perk_2,Engineering_Area_04_Perk_3,Engineering_Area_05_Perk_1,Engineering_Area_05_Perk_2,Engineering_Area_06_Perk_1,Engineering_Area_06_Perk_2,Engineering_Area_07_Perk_1,Engineering_Area_07_Perk_2,Engineering_Area_07_Perk_3,Engineering_Area_08_Perk_1,Engineering_Area_08_Perk_2,Engineering_Area_09_Perk_1,Engineering_Area_10_Perk_1,Engineering_Area_10_Perk_2,Gunslinger_Area_01_Perk_1,Gunslinger_Area_01_Perk_2,Gunslinger_Area_02_Perk_1,Gunslinger_Area_02_Perk_2,Gunslinger_Area_03_Perk_1,Gunslinger_Area_03_Perk_2,Gunslinger_Area_04_Perk_1,Gunslinger_Area_04_Perk_2,Gunslinger_Area_04_Perk_3,Gunslinger_Area_05_Perk_1,Gunslinger_Area_05_Perk_2,Gunslinger_Area_06_Perk_1,Gunslinger_Area_06_Perk_2,Gunslinger_Area_07_Perk_1,Gunslinger_Area_07_Perk_2,Gunslinger_Area_08_Perk_1,Gunslinger_Area_08_Perk_2,Gunslinger_Area_09_Perk_1,Gunslinger_Area_10_Perk_1,Hacking_Area_01_Perk_1,Hacking_Area_01_Perk_2,Hacking_Area_02_Perk_1,Hacking_Area_02_Perk_2,Hacking_Area_03_Perk_1,Hacking_Area_03_Perk_2,Hacking_Area_04_Perk_1,Hacking_Area_04_Perk_2,Hacking_Area_05_Perk_1,Hacking_Area_06_Perk_1,Hacking_Area_06_Perk_2,Hacking_Area_07_Perk_1,Hacking_Area_07_Perk_2,Hacking_Area_08_Perk_1,Hacking_Area_08_Perk_2,Hacking_Area_09_Perk_1,Hacking_Area_09_Perk_2,Hacking_Area_10_Perk_1,Hacking_Area_10_Perk_2,Kenjutsu_Area_01_Perk_1,Kenjutsu_Area_01_Perk_2,Kenjutsu_Area_02_Perk_1,Kenjutsu_Area_02_Perk_2,Kenjutsu_Area_03_Perk_1,Kenjutsu_Area_03_Perk_2,Kenjutsu_Area_04_Perk_1,Kenjutsu_Area_04_Perk_2,Kenjutsu_Area_05_Perk_1,Kenjutsu_Area_05_Perk_2,Kenjutsu_Area_06_Perk_1,Kenjutsu_Area_06_Perk_2,Kenjutsu_Area_07_Perk_1,Kenjutsu_Area_07_Perk_2,Kenjutsu_Area_08_Perk_1,Kenjutsu_Area_08_Perk_2,Stealth_Area_01_Perk_1,Stealth_Area_01_Perk_2,Stealth_Area_02_Perk_1,Stealth_Area_02_Perk_2,Stealth_Area_02_Perk_3,Stealth_Area_03_Perk_1,Stealth_Area_03_Perk_2,Stealth_Area_03_Perk_3,Stealth_Area_04_Perk_1,Stealth_Area_04_Perk_2,Stealth_Area_05_Perk_1,Stealth_Area_05_Perk_2,Stealth_Area_05_Perk_3,Stealth_Area_06_Perk_1,Stealth_Area_06_Perk_2,Stealth_Area_07_Perk_1,Stealth_Area_07_Perk_2,Stealth_Area_07_Perk_3,Stealth_Area_08_Perk_1,Stealth_Area_08_Perk_2,Stealth_Area_08_Perk_3,Stealth_Area_09_Perk_1,Stealth_Area_09_Perk_2,Stealth_Area_09_Perk_3,Stealth_Area_10_Perk_1,Count,Invalid",0],
+["gamedataPerkUtility",2,0,"ActiveUtility,PassiveUtility,TriggeredUtility,Count,Invalid",0],
+["gamedataPerkWeaponGroupType",2,0,"AssaultRiflesPerkWeaponGroup,BladesPerkWeaponGroup,BluntsPerkWeaponGroup,BodyGunsPerkWeaponGroup,CoolDualWieldingPerkWeaponGroup,CoolGunsPerkWeaponGroup,HandgunsPerkWeaponGroup,LMGsPerkWeaponGroup,PrecisionGunsPerkWeaponGroup,ReflexesGunsPerkWeaponGroup,SMGsPerkWeaponGroup,ShotgunsPerkWeaponGroup,SmartGunsPerkWeaponGroup,TechGunsPerkWeaponGroup,ThrowablePerkWeaponGroup,Count,Invalid",0],
+["gamedataPingType",2,0,"Device,Door,Elevator,Junction,Location,Loot,Trap,Count,Invalid",0],
+["gamedataPlayerBuild",2,0,"Cool,Netrunner,Reflexes,Solo,Techie,Count,Invalid",0],
+["gamedataPlayerPossesion",2,0,"Default,Johnny,Count,Invalid",0],
+["gamedataProficiencyType",2,0,"Assault,Athletics,Brawling,ColdBlood,CombatHacking,CoolSkill,Crafting,Demolition,Engineering,Espionage,Gunslinger,Hacking,IntelligenceSkill,Kenjutsu,Level,ReflexesSkill,Stealth,StreetCred,StrengthSkill,TechnicalAbilitySkill,Count,Invalid",0],
+["gamedataProjectileLaunchMode",2,0,"Regular,Tracking,Count,Invalid",0],
+["gamedataProjectileOnCollisionAction",2,0,"Bounce,Pierce,Stop,StopAndStick,StopAndStickPerpendicular,Count,Invalid",0],
+["gamedataQuality",2,0,"Common,CommonPlus,Epic,EpicPlus,Iconic,Legendary,LegendaryPlus,LegendaryPlusPlus,Random,Rare,RarePlus,Uncommon,UncommonPlus,Count,Invalid",0],
+["gamedataReactionPresetType",2,0,"Cerberus_Aggressive,Child,Civilian_Grabbable,Civilian_Guard,Civilian_Neutral,Civilian_NoReaction,Civilian_Passive,Corpo_Aggressive,Corpo_Passive,Follower,Ganger_Aggressive,Ganger_Passive,InVehicle_Aggressive,InVehicle_Civilian,InVehicle_Passive,Lore_Aggressive,Lore_Civilian,Lore_Passive,Mechanical_Aggressive,Mechanical_NonCombat,Mechanical_Passive,NoReaction,Police_Aggressive,Police_Passive,Sleep_Aggressive,Sleep_Civilian,Sleep_Passive,Count,Invalid",0],
+["gamedataSearchFilterMaskType",2,0,"Att_Friendly,Att_Hostile,Att_Neutral,Obj_Device,Obj_Other,Obj_Player,Obj_Puppet,Obj_Sensor,Sp_Aggressive,Sp_AimAssistEnabled,Sp_VisibleThroughGeometry,St_Alive,St_AliveAndActive,St_Conscious,St_Dead,St_DeadOrInactive,St_Defeated,St_MountedToBike,St_MountedToCar,St_MountedToVehicle,St_NotDefeated,St_QuickHackable,St_TurnedOff,St_TurnedOn,St_Unconscious,TF_None,Count,Invalid",0],
+["gamedataSenseObjectType",2,0,"Camera,Deadbody,Follower,Npc,Player,Turret,Undefined,Count,Invalid",0],
+["gamedataSimpleValueNodeValueType",2,0,"String,Number,Bool,Ident",0],
+["gamedataSpawnableObjectPriority",2,0,"Crowd,Quest,Regular,Count,Invalid",0],
+["gamedataStatPoolType",2,0,"AccumulatedDoT,Adrenaline,Aggressiveness,Armor,BerserkCharge,BleedingTrigger,BurningTrigger,CPUPower,CWMaskCharges,CallReinforcementProgress,CyberdeckOverclock,Durability,E3_BossWeakSpotHealth,ElectrocutedTrigger,Fear,GrenadesCharges,HealingItemsCharges,Health,HitShapeArmor,JenkinsHelper,LeftArmHealth,LeftLegHealth,Memory,OpticalCamoCharges,Overshield,Oxygen,PhoneCallDuration,Poise,PoisonTrigger,ProjectileLauncherCharges,QuickHackDuration,QuickHackUpload,ReprimandEscalation,RightLegHealth,SandevistanCharge,Stamina,StunTrigger,ThrowRecovery,TimeBank,UnlockProgress,VehicleMissileLauncherCharges,WeakspotHealth,WeaponCharge,WeaponOverheat,CPOShockedTrigger,CPO_Armor,CPO_NPC_Importance,Count,Invalid",0],
+["gamedataStatType",2,0,"ADSSpeedPercentBonus,ADSSpeedPercentBonusModifierHelper,ADSStaminaRegenMultiplier,ARSMGLMGMod2_HorRecoil,ARSMGLMGMod2_RecoilKick,ARSMGLMGMod2_RecoilKickCover,ARSMGLMGMod3_SpreadPerShot,Acceleration,AccumulatedDoT,AccumulatedDoTDecayDelayOnChange,AccumulatedDoTDecayEnabled,AccumulatedDoTDecayEndThrehold,AccumulatedDoTDecayRate,AccumulatedDoTDecayStartDelay,AccumulatedDoTDecayStartThreshold,Accuracy,AddExtraHitImpactVfx,AdditionalStealthDamage,Adrenaline,AimFOV,AimInTime,AimOffset,AimOutTime,AimTime,AimingCost,AirDrop_BurningApplicationRate,Airdropped,AllDamageDonePercentBonus,AllowMovementInput,AllowRotation,AmmoPerQuickMelee,AntiVirusCooldownReduction,ApplicationChance,Armor,ArmorEffectivenessMultiplier,ArmorMultBonus,ArmorPenetrationBonus,Assault,AssaultMastery,AssaultRifleStaminaCostReduction,AssaultTrait01Stat,Athletics,AthleticsMastery,AthleticsTrait01Stat,AttackPenetration,AttackSpeed,AttackSpeedPercent,AttacksNumber,AttacksPerSecond,AttacksPerSecondBase,AttunementHelper,AttunementHelper2,AttunementHelper3,AttunementHelper4,AttunementHelper5,AudioLocomotionStimRangeMultiplier,AudioStimRangeMultiplier,AutoReveal,AutocraftDuration,AutomaticReplenishment,AutomaticUploadPerk,AxeStaminaCostReduction,BaseChargeTime,BaseDamage,BaseDamageMax,BaseDamageMin,BaseKnockdownImpulse,BaseMaxChargeThreshold,BaseMeleeAttackStaminaCost,BaseRicochetDamageModifier,BatonStaminaCostReduction,BerserkArmorBonus,BerserkChargesDecayBegins,BerserkChargesDecayEnabled,BerserkChargesDecayEnds,BerserkChargesDecayRate,BerserkChargesDecayRateMult,BerserkChargesDecayStartDelay,BerserkChargesDelayOnChange,BerserkChargesRegenBegins,BerserkChargesRegenEnabled,BerserkChargesRegenEnds,BerserkChargesRegenRate,BerserkCooldownBase,BerserkCooldownReduction,BerserkDurationBase,BerserkDynamicHealthBonusOnActivation,BerserkHealthBonusPerKillCount,BerserkHealthRegenBonus,BerserkKillCount,BerserkMeleeDamageBonus,BerserkRechargeDuration,BerserkRecoilReduction,BerserkResistancesBonus,BerserkShockwaveDamage,BerserkShockwaveRangeBonus,BerserkStaticHealthBonusOnActivation,BerserkSwayReduction,BlackWallStack,BladeMod1_CritChance,BleedingApplicationRate,BleedingApplicationRateModifierHelper,BleedingImmunity,BlindImmunity,BlindResistance,BlockCyberwareBreaches,BlockFactor,BlockLocomotionWhenLeaningOutOfCover,BlockOpticalCamoRelicPerk,BlockQuickhackMenu,BlockReduction,BloodPumpMaxCharges,BloodQueueHealing,BluntFinisherHealthThresholdIncrease,BluntMod1_KnockbackChance,BluntMod2_BleedChance,BluntMod2_BleedConverter,BluntMod3_ModPower,BonusCarryCapacity,BonusChargeDamage,BonusCritChanceVsElectrocutedEnemies,BonusCritChanceVsElectrocutedEnemiesModifierHelper,BonusDPS,BonusDamageAgainstBosses,BonusDamageAgainstBossesModifierHelper,BonusDamageAgainstElites,BonusDamageAgainstMechanicals,BonusDamageAgainstRares,BonusDamagePerHit,BonusDmgVsRaresAndElites,BonusHealth,BonusMemory,BonusPercentDamageToEnemiesAtFullHealth,BonusPercentDamageToEnemiesAtFullHealthModifierHelper,BonusPercentDamageToEnemiesBelowHalfHealth,BonusPercentDamageToEnemiesBelowHalfHealthModifierHelper,BonusPercentDamageVsBurningEnemies,BonusPercentDamageVsBurningEnemiesModifierHelper,BonusQuickHackDamage,BonusQuickHackDamageModifierHelper,BonusRecoilKick,BonusRicochetAngle,BonusRicochetCritChance,BonusRicochetDamage,BonusRicochetDamageModifierHelper,BonusSmartGunTimeToLock,BonusSpreadChange,BonusStamina,BossResistance,BossResistanceModifierHelper,Brake,BrakeDot,Brawling,BrawlingMastery,BrawlingTrait01Stat,BreachStreakBuffBonus,BufferSize,BulletDeadReckoningEnabled,BulletDeadReckoningMaxAngleCorrection,BulletDeadReckoningMaxRange,BulletDeadReckoningMinimumSpeed,BulletMagnetismDefaultAngle,BulletMagnetismHighVelocityAngle,BulletPseudoPierceHitVFxChance,BulletSurroundingHitVFxChance,BurningApplicationRate,BurningApplicationRateModifierHelper,BurningImmunity,BurningRegenStamina,CPUPower,CWMaskCharges,CWMaskChargesDecayStartDelay,CWMaskChargesDelayOnChange,CWMaskChargesRegenBegins,CWMaskChargesRegenEnabled,CWMaskChargesRegenEnds,CWMaskChargesRegenRate,CWMaskMaxCharges,CWMaskRechargeDuration,CallReinforcement,CameraDetectionSpeedReduction,CameraShutdownExtension,CanAerialTakedown,CanAimWhileDodging,CanAskToFollowOrder,CanAskToHolsterWeapon,CanAutomaticallyDisassembleJunk,CanAutomaticallyRestoreKnives,CanBleedingCriticallyHit,CanBleedingSlowTarget,CanBlindQuickHack,CanBlock,CanBreatheUnderwater,CanBuffCamoQuickHack,CanBuffMechanicalsOnTakeControl,CanBuffSturdinessQuickHack,CanBurningCriticallyHit,CanCallDrones,CanCallReinforcements,CanCatchUp,CanCatchUpDistance,CanCharge,CanChargedShoot,CanCloseCombat,CanCommsCallInQuickHack,CanCommsNoiseQuickHack,CanControlFullyChargedWeapon,CanCraftEpicItems,CanCraftFromInventory,CanCraftLegendaryItems,CanCraftRareItems,CanCraftTechAmmunition,CanCrouch,CanCyberwareMalfunctionQuickHack,CanDash,CanDataMineQuickHack,CanDealFullDamageToArmored,CanDeathQuickHack,CanDisassemble,CanDisassembleConsumables,CanDisassembleGadgets,CanDoGrandFinaleWithMantisBlades,CanDoRapidFireWithProjectileLauncher,CanDropWeapon,CanElectrocuteNullifyStats,CanElectrocuteRoot,CanExitWSOnSoundStimuli,CanExplodeQuickHack,CanFastTravelWhileEncumbered,CanFistsCauseBleeding,CanForceDismbember,CanFullyChargeWeapon,CanGrab,CanGrappleAndroids,CanGrappleSilently,CanGrenadeLaunch,CanGrenadeQuickHack,CanGrenadesCriticallyHit,CanGrenadesDealExternalDamage,CanGroundSlamInAir,CanGroundSlamOnGround,CanGuardBreak,CanHeartattackQuickHack,CanIgnoreArmorDamageReduction,CanIgnoreStamina,CanIgnoreWeaponStaminaPenaties,CanInstaKillNPCs,CanInstallTechMods,CanJamWeaponLvl2QuickHack,CanJamWeaponQuickHack,CanJump,CanLandSilently,CanLegendaryCraftedWeaponsBeBoosted,CanLegendaryCraftedWeaponsBeBoosted2,CanLocomotionMalfunctionQuickHack,CanMadnessQuickHack,CanMalfunctionQuickHack,CanMeleeBerserk,CanMeleeDash,CanMeleeInfinitelyCombo,CanMeleeLeap,CanMeleeLeapInAir,CanMeleeLeapTakedown,CanMemoryWipeQuickHack,CanOnePunchWithGorillaArms,CanOverchargeWeapon,CanOverheatQuickHack,CanOverloadQuickHack,CanOverrideAttitudeQuickHack,CanOverrideAuthorizationQuickHack,CanParry,CanPerformBluntFinisher,CanPerformCoolFinisher,CanPerformMonowireFinisher,CanPerformReflexFinisher,CanPickUpBodyAfterTakedown,CanPickUpWeapon,CanPingQuickHack,CanPlayerBoostConsumables,CanPlayerBoostGrenades,CanPlayerDodgeOnDetection,CanPlayerExitCombatWithOpticalCamo,CanPlayerGagOnDetection,CanPlayerPierceDriver,CanPlayerPiercePoisonImmunity,CanPoisonLowerArmor,CanPoisonSlow,CanPreciseShoot,CanPushBack,CanPushFromGrapple,CanQuickHackCriticallyHit,CanQuickMeleeStagger,CanQuickhack,CanQuickhackHealPuppet,CanQuickhackTransferBetweenEnemies,CanRegenInCombat,CanRemoveModsFromClothing,CanRemoveModsFromWeapons,CanResurrectAllies,CanRetreat,CanRetrieveModsFromDisassemble,CanRunSilently,CanSandevistanSprintHarass,CanScrapPartsFromMechanicals,CanSeeCyberwareBreaches,CanSeeGrenadeRadius,CanSeeRicochetVisuals,CanSeeThroughOpticalCamos,CanSeeThroughSmoke,CanSeeThroughWalls,CanShareThreatsWithPlayer,CanShootWhileCarryingBody,CanShootWhileDodging,CanShootWhileGrappling,CanShootWhileMoving,CanShootWhileVaulting,CanSilentKill,CanSmartShoot,CanSpreadMonoWireQuickhack,CanSprint,CanSprintHarass,CanSprintWhileCarryingBody,CanSuicideQuickHack,CanSwitchWeapon,CanTakeControlQuickHack,CanTakedownLethally,CanTakedownSilently,CanTaunt,CanThrowWeapon,CanUpgradeFromInventory,CanUpgradeToLegendaryQuality,CanUseAntiStun,CanUseBiohazardGrenades,CanUseCloseRing,CanUseCombatStims,CanUseConsumables,CanUseCoolingSystem,CanUseCovers,CanUseCuttingGrenades,CanUseEMPGrenades,CanUseExtremeRing,CanUseFarRing,CanUseFlashbangGrenades,CanUseFragGrenades,CanUseGrenades,CanUseHolographicCamo,CanUseIncendiaryGrenades,CanUseLeftHand,CanUseLegs,CanUseMantisBlades,CanUseMediumRing,CanUseMeleeRing,CanUseNewMeleewareAttackSpyTree,CanUseOpticalCamo,CanUseOverclock,CanUsePainInhibitors,CanUsePersonalSoundSilencer,CanUsePhoneUnderWater,CanUseProjectileLauncher,CanUseReconGrenades,CanUseRetractableShield,CanUseRightHand,CanUseShootingSpots,CanUseSmokeGrenades,CanUseStaticCamo,CanUseStrongArms,CanUseTakedowns,CanUseTerrainCamo,CanUseZoom,CanWalkSilently,CanWallStick,CanWeaponBlock,CanWeaponBlockAttack,CanWeaponComboAttack,CanWeaponCriticallyHit,CanWeaponCrouchAttack,CanWeaponDash,CanWeaponDeflect,CanWeaponIgnoreArmor,CanWeaponInfinitlyCombo,CanWeaponJumpAttack,CanWeaponLeap,CanWeaponMalfunctionQuickHack,CanWeaponReload,CanWeaponReloadWhileInactive,CanWeaponReloadWhileSliding,CanWeaponReloadWhileSprinting,CanWeaponReloadWhileVaulting,CanWeaponSafeAttack,CanWeaponShoot,CanWeaponShootWhileSliding,CanWeaponShootWhileSprinting,CanWeaponShootWhileVaulting,CanWeaponSprintAttack,CanWeaponStrongAttack,CanWeaponTriggerHeadshot,CannotBeDetectedWhileSubmerged,CannotBeHealed,CannotSprintHarass,CapacityBoosterHumanity,CarryCapacity,CarryCapacityModifierHelper,CausingPanicReducesUltimateHacksCost,ChainswordStaminaCostReduction,Charge,ChargeBonus,ChargeDischargeTime,ChargeFullMultiplier,ChargeMaxTimeInChargedState,ChargeMinValueBonus,ChargeMultiplier,ChargeReadyPercentage,ChargeShouldFireWhenReady,ChargeTime,ChemicalDamage,ChemicalDamageAdditiveMultiplier,ChemicalDamageMax,ChemicalDamageMin,ChemicalDamageModifierHelper,ChemicalDamagePercent,ChemicalDamagePercentBonus,ChemicalDamagePercentBonusModifierHelper,ChemicalResistance,ChemicalResistanceModifierHelper,ChimeraModInstalled,ChingadaMadreBonanza,ClimbSpeedModifier,ClipTimesCycle,ClipTimesCycleBase,ClipTimesCyclePlusReload,ClipTimesCyclePlusReloadBase,CloudComputingTraps,ColdBlood,ColdBloodBuffBonus,ColdBloodDurationReductor,ColdBloodMastery,ColdBloodMaxDuration,ColdBloodMaxStacks,ColdBloodTrait01,CombatHacking,CombatHackingMastery,CommonTierFailsafe,CommsCallDistance,CommsNoiseJamOnQuickhack,ControlledRandomPower,Cool,CoolAllocated,CoolAvailable,CoolOpticalDuration,CoolSkill,Cool_Inbetween_Right_3_Stacks,CounterattackGuardbreakImmunity,Crafting,CraftingBonusArmorValue,CraftingBonusArmorValue2,CraftingBonusGrenadeDamage,CraftingBonusWeaponDamage,CraftingBonusWeaponDamage2,CraftingCostReduction,CraftingItemLevelBoost,CraftingMastery,CraftingMaterialDropChance,CraftingMaterialRandomGrantChance,CraftingMaterialRetrieveChance,CraftingTrait01,CritChance,CritChanceBonus,CritChanceBonusModifierHelper,CritChanceModifierHelper,CritChanceTimeCritDamage,CritDPSBonus,CritDamage,CritDamageBonus,CritDamageBonusModifierHelper,CritDamageModifierHelper,CrouchSprintStaminaCostReduction,CyberWareMalfunctionBlocked,CyberWareMalfunctionBlockedMaxStacks,CyberWareMalfunctionDoT,CyberdeckOverclockCooldown,CyberdeckOverclockDecayRate,CyberdeckOverclockDecayStartDelay,CyberdeckOverclockDelayOnChange,CyberdeckOverclockDuration,CyberdeckOverclockEmptyStat,CyberdeckOverclockRegenBegins,CyberdeckOverclockRegenEnabled,CyberdeckOverclockRegenEnds,CyberdeckOverclockRegenRate,CyberdeckOverclockStatValue,CyberwareCooldownReduction,CyberwareDurationBuff,CyberwareMalfunctionCanExplode,CyberwareMalfunctionDamageMultiplier,CyberwareMalfunctionStacks,CyberwareRechargeSpeedBonus,CyberwareTinkererStat,CycleTime,CycleTimeAimBlockDuration,CycleTimeAimBlockStart,CycleTimeBase,CycleTimeBonus,CycleTimeDPSComponent,CycleTimeShootingMult,CycleTimeShootingMultPeriod,CycleTime_Burst,CycleTime_BurstMaxCharge,CycleTime_BurstSecondary,CycleTriggerModeTime,DPS,DamageFalloffDisabled,DamageHackSpread,DamageOverTimePercentBonus,DamageOverTimePercentBonusModifierHelper,DamageOverTimeResistance,DamageOverTimeResistanceModifierHelper,DamagePerHit,DamageQuickHackMemoryCostReduction,DamageReduction,DamageReductionBulletExplosion,DamageReductionDamageOverTime,DamageReductionExplosion,DamageReductionMelee,DamageReductionQuickhacks,DashAttackStaminaCostReduction,DataLeakTraps,DealsChemicalDamage,DealsElectricDamage,DealsPhysicalDamage,DealsThermalDamage,Deceleration,DefeatedHeadDamageThreshold,DefeatedLArmDamageThreshold,DefeatedLLegDamageThreshold,DefeatedRArmDamageThreshold,DefeatedRLegDamageThreshold,DefeatingEnemiesReduceHacksCost,Demolition,DemolitionMastery,DemolitionTrait01Stat,Detection,DetectionSpeedDecrease,DeviceMemoryCostReduction,DeviceMemoryCostReductionMult,DisableCyberwareOnBurning,DisassemblingIngredientsDoubleBonus,DisassemblingMaterialQualityObtainChance,DismHeadDamageThreshold,DismLArmDamageThreshold,DismLLegDamageThreshold,DismRArmDamageThreshold,DismRLegDamageThreshold,DoNotCheckFriendlyFireMadnessPassive,DodgeStaminaCostReduction,DodgeStaminaCostReductionModifierHelper,DriverUpdatePerkFlag,DualShotgunStaminaCostReduction,DualWieldZoomLevel,DummyModCritDamage,DummyResistanceStat,Durability,DurationBonusBleeding,DurationBonusBurning,DurationBonusControlQuickhack,DurationBonusCovertQuickhack,DurationBonusElectrified,DurationBonusOverclock,DurationBonusPoisoned,DurationBonusQuickhack,DurationBonusQuickhackModifierHelper,DurationBonusStun,DurationReductionDot,EMPImmunity,EdgerunnerHealthReduction,EffectiveChargeTime,EffectiveDPS,EffectiveDamagePerHit,EffectiveDamagePerHitMax,EffectiveDamagePerHitMin,EffectiveDamagePerHitTimesAttacksPerSecond,EffectiveQualityToMaxQualityRatio,EffectiveRange,EffectiveRangeBonus,EffectiveTier,EffectorChance,ElectricDamage,ElectricDamageAdditiveMultiplier,ElectricDamageMax,ElectricDamageMin,ElectricDamageModifierHelper,ElectricDamagePercent,ElectricDamagePercentBonus,ElectricDamagePercentBonusModifierHelper,ElectricResistance,ElectricResistanceModifierHelper,ElectrocuteImmunity,ElectrocutedApplicationRate,ElectrocutedApplicationRateModifierHelper,ElectroshockMechanismProcChance,ElementalDamagePerHit,ElementalResistanceMultiplier,EmptyReloadEndTime,EmptyReloadTime,EmptySlot_GenerationWeight_On_TierPlus,EmptyStat,EnemyChemicalResistanceReduction,EnemyHackUploadProgressBumpMultiplier,EnemyQuickHackUploadDurationBonus,Engineering,EngineeringMastery,EngineeringTrait01,EquipActionDuration_Corpo,EquipActionDuration_Gang,EquipAnimationDuration_Corpo,EquipAnimationDuration_Gang,EquipDuration,EquipDuration_First,EquipItemTime_Corpo,EquipItemTime_Gang,Espionage,EvadeImpulse,Evasion,ExecuteDismemberByHealthChance,ExecuteDismemberProximityChance,ExhaustionImmunity,ExplosionDamagePercentBonus,ExplosionDamagePercentBonusModifierHelper,ExplosionKillsRecudeUltimateHacksCost,ExplosionResistance,ExplosionResistanceModifierHelper,ExtendedStealthDuration,FFInputLock,FallDamageReduction,FearOnQuickHackKill,FinisherHealthThresholdIncrease,FinisherHealthThresholdIncreaseForQueue,FinisherIsAvailable,Finisher_TargetHealthMax_Clamp,FirePower,FirePowerBonus,FirstHackInQueueUploadTimeDecrease,FirstHackOfTypeInQueueRAMDecrease,FistsStaminaCostReduction,FocusedGrenadeShootingPerk,ForcePreventResurrect,ForceQualityHelper,FullAutoOnFullCharge,FullAutoStaminaCostPenalty,FullyChargedThreshold,GearheadDamageMultiplier,GenericMod1_Damage,GenericStatPrereqValue,GrenadeDamagePercentBonus,GrenadeDamagePercentBonusModifierHelper,GrenadeExplosionBonusDamage,GrenadeExplosionBonusRange,GrenadesCharges,GrenadesChargesDecayStartDelay,GrenadesChargesDelayOnChange,GrenadesChargesRegenBegins,GrenadesChargesRegenEnabled,GrenadesChargesRegenEnds,GrenadesChargesRegenMult,GrenadesChargesRegenMultModifierHelper,GrenadesChargesRegenRate,GrenadesMaxCharges,GrenadesRechargeDuration,GroundSlamCooldownModifier,Gunslinger,GunslingerMastery,GunslingerTrait01Stat,HGMod1_Accuracy,HGMod1_Accuracy_Left,HGMod1_CommonStacks,HGMod1_EpicStacks,HGMod1_LegendaryStacks,HGMod1_ModCount,HGMod1_RareStacks,HGMod1_StackCount,HGMod1_UncommonStacks,HGMod2_CritChance,HGMod2_Spread,HGMod2_Swap,HGMod3_Sway,HackRevealPositionModifier,HackedEnemiesGetDamagedByFriendlyFire,HackedEnemyArmorReduction,Hacking,HackingMastery,HackingPenetration,HackingResistance,HackingResistanceUltimate,HandgunStaminaCostReduction,Handling,HasAdditionalSplinterSlot,HasAheadTargeting,HasAirHover,HasAirThrusters,HasAutoReloader,HasAutomaticReplenishment,HasAutomaticTagging,HasBerserk,HasBleedImmunity,HasBlindImmunity,HasBoostedCortex,HasBurningBuffs,HasCameraLinking,HasChargeJump,HasCritImmunity,HasCyberdeck,HasCybereye,HasDodge,HasDodgeAir,HasDoubleJump,HasElectricCoating,HasElectroPlating,HasExtendedHitReactionImmunity,HasFireproofSkin,HasGPS,HasGlowingTattoos,HasGraphiteTissue,HasGrenadeHack,HasHackingInteractions,HasHealingReapplication,HasHealthMonitorBomb,HasHostileHackImmunity,HasICELevelBooster,HasImmunityToNPCQuickhacks,HasInfravision,HasJuiceInjector,HasKerenzikov,HasKerenzikovOmen,HasKerenzikovSlide,HasKers,HasKiroshiOpticsFragment,HasKnifeSharpener,HasLinkToBountySystem,HasLoweringPerception,HasMadnessLvl4Passive,HasMajorQuickhackResistance,HasMechanicalControl,HasMeleeHitReactionAndTakedownResistance,HasMeleeTargeting,HasMetabolicEnhancer,HasMuzzleBrake,HasOpticalCamoEpic,HasOpticalCamoLegendary,HasOpticalCamoRare,HasPlatingGlitch,HasPoisonHeal,HasPoisonImmunity,HasPowerGrip,HasQuickhackResistance,HasRemoteBotAccessPointBreach,HasSandevistan,HasSandevistanTier1,HasSandevistanTier2,HasSandevistanTier3,HasSecondHeart,HasSelfHealingSkin,HasSmartLink,HasSpiderBotControl,HasStunImmunity,HasSubdermalArmor,HasSuperheroFall,HasSystemCollapse,HasThermovision,HasTimedImmunity,HasToxicCleanser,HasWallRunSkill,HeadshotCritChance,HeadshotDamageMultiplier,HeadshotDamageMultiplierModifierHelper,HeadshotImmunity,HealOnKillingBleedingTarget,HealOnKillingBleedingTargetModifierHelper,HealingItemMaxCharges,HealingItemsCharges,HealingItemsChargesDecayStartDelay,HealingItemsChargesDelayOnChange,HealingItemsChargesRegenBegins,HealingItemsChargesRegenEnabled,HealingItemsChargesRegenEnds,HealingItemsChargesRegenMult,HealingItemsChargesRegenMultModifierHelper,HealingItemsChargesRegenRate,HealingItemsEffectPercentBonus,HealingItemsEffectPercentBonusModifierHelper,HealingItemsRechargeDuration,Health,HealthBonusBlackmarket,HealthGeneralRegenRateAdd,HealthGeneralRegenRateAddModifierHelper,HealthGeneralRegenRateMult,HealthGeneralRegenRateMultModifierHelper,HealthInCombatRegenDelayOnChange,HealthInCombatRegenEnabled,HealthInCombatRegenEndThreshold,HealthInCombatRegenRate,HealthInCombatRegenRateAdd,HealthInCombatRegenRateBase,HealthInCombatRegenRateMult,HealthInCombatRegenStartThreshold,HealthInCombatStartDelay,HealthModifierHelper,HealthOutOfCombatRegenDelayOnChange,HealthOutOfCombatRegenEnabled,HealthOutOfCombatRegenEndThreshold,HealthOutOfCombatRegenRate,HealthOutOfCombatRegenRateAdd,HealthOutOfCombatRegenRateBase,HealthOutOfCombatRegenRateMult,HealthOutOfCombatRegenStartThreshold,HealthRegainOnKill,HealthRegainOnKillModifierHelper,Hearing,HeavyAttacksNumber,HiddenSlot_GenerationWeight_On_TierPlus,HighlightAccessPoint,HitDismembermentFactor,HitReactionDamageHealthFactor,HitReactionFactor,HitShapeArmor,HitTimerAfterDefeated,HitTimerAfterImpact,HitTimerAfterImpactMelee,HitTimerAfterKnockdown,HitTimerAfterPain,HitTimerAfterStagger,HitTimerAfterStaggerMelee,HitWoundsFactor,HoldDuration,HoldEnterDuration,HoldTimeoutDuration,HolographicSkinCooldownDuration,HolographicSkinDuration,HousingBuffsDurationBonus,Humanity,HumanityAllocated,HumanityAvailable,HumanityOverallocated,HumanityOverallocationPossible,HumanityTotalMaxValue,IconicCWFromTreasureChestLooted,IconicItemUpgraded,IconicJointLockCover,IgnoreAwarenessCostWhenOverclocked,ImpactDamageThreshold,ImpactDamageThresholdImpulse,ImpactDamageThresholdInCover,InVehicleDamageTakenPercent,InhalerBaseHealing,InjectorBaseHealing,InjectorBaseOverTheTimeHealing,InjectorHealingDecayStartDelay,InjectorHealingDelayOnChange,InjectorHealingRegenBegins,InjectorHealingRegenEnabled,InjectorHealingRegenEnds,Intelligence,IntelligenceAllocated,IntelligenceAvailable,IntelligenceSkill,IntelligenceSkillcheckBonus,IntrinsicQuickHackUploadBonus,IntrinsicReloadTimeBonus,IntrinsicZoomLevelBonus,IsAVMaxTac,IsAggressive,IsAimingWithWeapon,IsBalanced,IsBlocking,IsCautious,IsCrowd,IsDefensive,IsDeflecting,IsDodgeStaminaFree,IsDodging,IsExcludedFromExtraHealingOnHigherDifficulties,IsExo,IsFastMeleeArchetype,IsFastRangedArchetype,IsGenericMeleeArchetype,IsGenericRangedArchetype,IsHealingItemEquipped,IsHeavyRangedArchetype,IsIgnoredByEnemyNPC,IsInvulnerable,IsItemBroken,IsItemCracked,IsItemCrafted,IsItemIconic,IsItemPlus,IsItemUpgraded,IsMainBoss,IsManBig,IsManMassive,IsMechanical,IsNetrunnerArchetype,IsNotSlowedDuringADS,IsNotSlowedDuringBlock,IsNotSlowedDuringReload,IsPlayerGuardian,IsReckless,IsShotgunnerArchetype,IsSniperArchetype,IsSprintStaminaFree,IsStrongMeleeArchetype,IsTechieArchetype,IsTier1Archetype,IsTier2Archetype,IsTier3Archetype,IsTier4Archetype,IsWeakspot,IsWeaponLethal,ItemArmor,ItemArmorModifierHelper,ItemLevel,ItemPlusDPS,ItemPurchasedAtVendor,ItemRequiresElectroPlating,ItemRequiresPowerGrip,ItemRequiresSmartLink,JenkinsHelper,JenkinsHelperDecayEnabled,JenkinsHelperDecayPerSecond,JenkinsHelperEmptyStat,JenkinsHelperRegenEnabled,JenkinsHelperRegenPerSecond,JumpHeight,JumpSpeedModifier,KatanaStaminaCostReduction,Kenjutsu,KenjutsuMastery,KenjutsuTrait01Stat,KerenzikovCooldownDuration,KiroshiMaxZoomLevel,KiroshiPierceScanAngle,KiroshiPierceScanRange,KnifeStaminaCostReduction,KnockdownDamageThreshold,KnockdownDamageThresholdImpulse,KnockdownDamageThresholdInCover,KnockdownImmunity,KnockdownImpulse,Level,Liberty_Padre_BurningApplicationRate,LightMachinegunStaminaCostReduction,LimbHealth,LinearDirectionUpdateMax,LinearDirectionUpdateMaxADS,LinearDirectionUpdateMin,LinearDirectionUpdateMinADS,LocomotionExperienceReward,LocomotionPenaltyDisabled,LootLevel,LowerActiveCooldownOnDefeat,LowerHackingResistanceOnHack,MacheteStaminaCostReduction,MagazineAutoRefill,MagazineCapacity,MagazineCapacityBase,MagazineCapacityBonus,MagazineCapacityDPSComponent,ManiacPerkBonusSpeed,ManiacStatCounter,MantisBladesStaminaCostReduction,MaxDuration,MaxPercentDamageTakenPerHit,MaxQuality,MaxQualityWhenLooted,MaxSpeed,MaxSpeedModifierHelper,MaxStacks,MaxStacksBonusBleeding,MaxStacksBonusBurning,MaximumRange,MechResistance,MechResistanceModifierHelper,MechanicalsBuffDPSBonus,MeleeAttackComboDuration,MeleeAttackDuration,MeleeBorgStaminaDrain,MeleeDamagePercentBonus,MeleeDamagePercentBonusModifierHelper,MeleeMod1_CritChance,MeleeMod1_CritDamage,MeleeMod2_Duration,MeleeMod2_Stacks,MeleeMod3_CritChance,MeleeMod3_CritDamage,MeleeProjectileGravitySimulationMultiplier,MeleeResistance,MeleeResistanceModifierHelper,Memory,MemoryCostModifier,MemoryCostReduction,MemoryRegenBonusBlackmarket,MemoryRegenDelayOnChange,MemoryRegenEnabled,MemoryRegenEndThreshold,MemoryRegenRate,MemoryRegenRateAdd,MemoryRegenRateBase,MemoryRegenRateMult,MemoryRegenStartThreshold,MemoryStartDelay,MemoryTrackerCooldownDuration,MemoryWipeImmunity,MicroGeneratorExplosionDamage,MinCharge,MinSpeed,MinigameBufferExtension,MinigameMaterialsEarned,MinigameMemoryRegenPerk,MinigameMoneyMultiplier,MinigameNextInstanceBufferExtensionPerk,MinigameShardChanceMultiplier,MinigameTimeLimitExtension,MinigameTrapsPossibilityChance,MitigationChance,MitigationChanceModifierHelper,MitigationStrength,MitigationStrengthModifierHelper,ModifierPower,ModifierPowerBase,ModsAmountInGenerationPool,MonoWiresStaminaCostReduction,MultiKill_Counter,MuzzleBreakRicochetBonus,NPCAnimationTime,NPCCorpoEquipItemDuration,NPCCorpoUnequipItemDuration,NPCDamage,NPCDoTDPS,NPCEquipItemDuration,NPCGangEquipItemDuration,NPCGangUnequipItemDuration,NPCLoopDuration,NPCLootLevelHelper,NPCRarity,NPCRecoverDuration,NPCStartupDuration,NPCThrowImmunity,NPCUnequipItemDuration,NPCUploadTime,NPCWeaponDropHelper,NPCWeaponDropRandomizer,NewPerkFinisherBlunt_TargetDistanceMax,NewPerkFinisherBlunt_TargetHealthMax,NewPerkFinisherCool_TargetDistanceMax,NewPerkFinisherCool_TargetHealthMax,NewPerkFinisherMonowire_TargetDistanceMax,NewPerkFinisherMonowire_TargetHealthMax,NewPerkFinisherReflexes_TargetDistanceMax,NewPerkFinisherReflexes_TargetHealthMax,NoJam,NumShotsInBurst,NumShotsInBurstMaxCharge,NumShotsInBurstSecondary,NumShotsToFire,NumberIgnoredTraps,OccupiedSlot_GenerationWeight_On_TierPlus,OnBikeDamageTakenPercent,OnBikeDamageTakenPercentMaxSpeed,OnBikeDamageTakenPercentMinSpeed,OnRevealHackProgressIncrement,OneHandBladeStaminaCostReduction,OneHandBluntStaminaCostReduction,OpticalCamoCharges,OpticalCamoChargesDecayRate,OpticalCamoChargesDecayRateMult,OpticalCamoChargesDecayStartDelay,OpticalCamoChargesDelayOnChange,OpticalCamoChargesRegenBegins,OpticalCamoChargesRegenEnabled,OpticalCamoChargesRegenEnds,OpticalCamoChargesRegenRate,OpticalCamoDuration,OpticalCamoDurationMultiplier,OpticalCamoEmptyStat,OpticalCamoIsActive,OpticalCamoRechargeDuration,OverchargeThreshold,OverclockSpreadChance,OverclockedStateHealthCost,Overheat,OverheatDurationIncrease,Overshield,OvershieldDecayDelayOnChange,OvershieldDecayEnabled,OvershieldDecayEndThrehold,OvershieldDecayRate,OvershieldDecayStartDelay,OvershieldDecayStartThreshold,OvershieldDelayOnChange,OvershieldGainedToHealAmountMultiplier,Oxygen,PRSRMod2_CommonCount,PRSRMod2_CommonStacks,PRSRMod2_EpicCount,PRSRMod2_EpicStacks,PRSRMod2_Handling,PRSRMod2_KillCount,PRSRMod2_LegendaryCount,PRSRMod2_LegendaryStacks,PRSRMod2_RareCount,PRSRMod2_RareStacks,PRSRMod2_Stacks,PRSRMod2_UncommonCount,PRSRMod2_UncommonStacks,PainEditorDamageReduction,PartArmor,PenetrationHealth,PercentDamageReductionFromPoisonedEnemies,PercentDamageReductionFromPoisonedEnemiesModifierHelper,PerfectChargeTimeWindowIncrease,PerfectChargeWindow,PersonalityAggressive,PersonalityCuriosity,PersonalityDisgust,PersonalityFear,PersonalityFunny,PersonalityJoy,PersonalitySad,PersonalityShock,PersonalitySurprise,PhoneCallDuration,PhysicalDamage,PhysicalDamageAdditiveMultiplier,PhysicalDamageMax,PhysicalDamageMin,PhysicalDamageModifierHelper,PhysicalDamagePercent,PhysicalImpulse,PhysicalResistance,PlayerCorruptedSandevistanChargesDecayEnabled,PlayerOnRevealHackProgressMultiplier,PlayerSandevistanChargesDecayEnabled,PlayerSandevistanChargesDecayPerSecond,PlayerSandevistanChargesEmptyStat,Poise,PoisonImmunity,PoisonRegenHealth,PoisonedApplicationRate,PoisonedApplicationRateModifierHelper,PostLexWilsonBuyPrice,PostTutorialCyberwarePrice,PowerLevel,PowerMod1_DamageConvert,PowerMod2_StaminaCost,PreFireTime,PrecisionRifleStaminaCostReduction,PrefersCovers,PrefersShootingSpots,PreventQuickhackStaggerDuration,PreventQuickhacking,Price,ProjectileLauncherCharges,ProjectileLauncherChargesDecayStartDelay,ProjectileLauncherChargesDelayOnChange,ProjectileLauncherChargesRegenBegins,ProjectileLauncherChargesRegenEnds,ProjectileLauncherChargesRegenMult,ProjectileLauncherChargesRegenRate,ProjectileLauncherMaxCharges,ProjectileLauncherQualityMult,ProjectileLauncherRechargeDuration,ProjectileLauncherRegenEnabled,ProjectilesPerShot,ProjectilesPerShotBase,ProjectilesPerShotBonus,Protection,Quality,QualityRequirementMetFlag,QualityToMaxQualityRatio,Quantity,QuickHackBlackWallSpreadNumber,QuickHackBlindSpreadNumber,QuickHackContagionSpreadNumber,QuickHackCritChance,QuickHackDuration,QuickHackDurationExtension,QuickHackEffectsApplied,QuickHackImmunity,QuickHackOverclockSpreadNumber,QuickHackQueueCount,QuickHackQueueSize,QuickHackQueueUploadTimeDecrease,QuickHackResistancesMod,QuickHackSpreadDistance,QuickHackSpreadDistanceIncrease,QuickHackSpreadNumber,QuickHackSuddenDeathChance,QuickHackUpload,QuickHackUploadTimeDecrease,QuickhackDamageBonusMultiplier,QuickhackDamageOverTimeBonusMultiplier,QuickhackExtraDamageMultiplier,QuickhackResistance,QuickhackResistanceModifierHelper,QuickhackShield,QuickhacksCooldownReduction,QuickhacksCooldownReductionModifierHelper,RamManagerCooldownReduction,RamOnKill,RamOnKillModifierHelper,RandomCurveInput,Range,RangedMod1_CritChance,Recoil,RecoilAllowSway,RecoilAlternateDir,RecoilAlternateDirADS,RecoilAngle,RecoilAngleADS,RecoilAngleReduction,RecoilAnimation,RecoilChargeMult,RecoilChargeMultADS,RecoilCycleSize,RecoilCycleSizeADS,RecoilCycleTime,RecoilCycleTimeADS,RecoilDelay,RecoilDir,RecoilDirADS,RecoilDirPlanCycleRandDir,RecoilDirPlanCycleRandDirADS,RecoilDirPlanCycleRandRangeDir,RecoilDirPlanCycleRandRangeDirADS,RecoilDirPlanSequence,RecoilDirPlanSequenceADS,RecoilDirReduction,RecoilDriftRandomRangeMax,RecoilDriftRandomRangeMin,RecoilEnableCycleX,RecoilEnableCycleXADS,RecoilEnableCycleY,RecoilEnableCycleYADS,RecoilEnableLinearX,RecoilEnableLinearXADS,RecoilEnableLinearY,RecoilEnableLinearYADS,RecoilEnableScaleX,RecoilEnableScaleXADS,RecoilEnableScaleY,RecoilEnableScaleYADS,RecoilFullChargeMult,RecoilFullChargeMultADS,RecoilHoldDuration,RecoilHoldDurationADS,RecoilKickMax,RecoilKickMaxADS,RecoilKickMin,RecoilKickMinADS,RecoilKickReduction,RecoilMagForFullDrift,RecoilMaxLength,RecoilMaxLengthADS,RecoilPercentBonus,RecoilPercentBonusModifierHelper,RecoilRecoveryMinSpeed,RecoilRecoveryMinSpeedADS,RecoilRecoverySpeed,RecoilRecoverySpeedADS,RecoilRecoveryTime,RecoilRecoveryTimeADS,RecoilScaleMax,RecoilScaleMaxADS,RecoilScaleTime,RecoilScaleTimeADS,RecoilSpeed,RecoilSpeedADS,RecoilTime,RecoilTimeADS,RecoilUseDifferentStatsInADS,Reflexes,ReflexesAllocated,ReflexesAvailable,ReflexesSkill,Reflexes_Left_Milestone_3_Stack,Reflexes_Left_Milestone_3_StackDecrease,Reflexes_Left_Milestone_3_StackIncrease,Reflexes_Right_Milestone_2_StaminaDeflectPerc,Reflexes_Right_Milestone_2_StaminaReduction,RefreshesPingOnQuickhack,RegenerateHPMinigamePerk,ReloadAmount,ReloadEndTime,ReloadEndTimeBase,ReloadSpeedPercentBonus,ReloadSpeedPercentBonusModifierHelper,ReloadTime,ReloadTimeBase,ReloadTimeBonus,ReloadTimeDPSComponent,ReloadTimeExhaustionPenalty,RemoveAllStacksWhenDurationEnds,RemoveColdBloodStacksOneByOne,RemoveSprintOnQuickhack,ReprimandEscalation,RestoreMemoryOnDefeat,RevealNetrunnerWhenHacked,RevealPositionMaxDistance,RevolverStaminaCostReduction,RicochetChance,RicochetCount,RicochetMaxAngle,RicochetMinAngle,RicochetTargetSearchAngle,RoadWarriorDamageMultiplier,RollForPlusBelowMaxQuality,RollForPlusOnMaxQuality,SEApplicationRateBasedOnWeaponCharge,SandevistanChargesDecayDelayOnChange,SandevistanChargesDecayStartDelay,SandevistanChargesRegenBegins,SandevistanChargesRegenDelayOnChange,SandevistanChargesRegenEnabled,SandevistanChargesRegenEnds,SandevistanChargesRegenStartDelay,SandevistanDashShoot,SandevistanKillRechargeValue,SandevistanRechargeDuration,SasquatchStaminaDrain,ScalingBlocked,ScanDepth,ScanTimeReduction,ScopeFOV,ScopeOffset,ScrapItemChance,SecondHeartCooldownDuration,SecondaryModifiersAdditiveMultiplier,SharedCacheTraps,ShinyWeaponRoll,ShootingOffsetAI,ShortCircuitOnCriticalHit,ShortDistanceDamageIncrease,ShorterChains,ShotDelay,ShotgunMod1_BuffDuration,ShotgunMod1_DismemberBonus,ShotgunMod1_ModCount,ShotgunMod2_BulletCountLeftLeg,ShotgunMod2_BulletCountRightLeg,ShotgunMod2_ModCount,ShotgunMod3_Spread,ShotgunStaminaCostReduction,ShouldIgnoreSmartUI,SimpleWeaponMod04,SkillBookExperience,SlideWhenLeaningOutOfCover,SmartGunAddSpiralTrajectory,SmartGunAdsLockingAnglePitch,SmartGunAdsLockingAngleYaw,SmartGunAdsMaxLockedTargets,SmartGunAdsTagLockAnglePitch,SmartGunAdsTagLockAngleYaw,SmartGunAdsTargetableAnglePitch,SmartGunAdsTargetableAngleYaw,SmartGunAdsTimeToLock,SmartGunAdsTimeToUnlock,SmartGunContinousLockEnabled,SmartGunDisableOnReload,SmartGunEvenDistributionPeriod,SmartGunHipLockingAnglePitch,SmartGunHipLockingAngleYaw,SmartGunHipMaxLockedTargets,SmartGunHipTagLockAnglePitch,SmartGunHipTagLockAngleYaw,SmartGunHipTargetableAnglePitch,SmartGunHipTargetableAngleYaw,SmartGunHipTimeToLock,SmartGunHipTimeToUnlock,SmartGunHitProbability,SmartGunHitProbabilityMultiplier,SmartGunKeepTargetsOnAimStateChange,SmartGunKeepTargetsOnWeaponSwap,SmartGunMaxLockedPointsPerTarget,SmartGunMissDelay,SmartGunMissRadius,SmartGunNPCApplySpreadAtHitplane,SmartGunNPCLockOnTime,SmartGunNPCLockTimeout,SmartGunNPCLockingAnglePitch,SmartGunNPCLockingAngleYaw,SmartGunNPCProjectileStartingOrientationAngleOffset,SmartGunNPCProjectileVelocity,SmartGunNPCShootProjectilesOnlyStraight,SmartGunNPCSpreadMultiplier,SmartGunNPCTrajectoryCurvatureMultiplier,SmartGunPlayerProjectileVelocity,SmartGunProjectileVelocityVariance,SmartGunSpiralCycleTimeMax,SmartGunSpiralCycleTimeMin,SmartGunSpiralRadius,SmartGunSpiralRampDistanceEnd,SmartGunSpiralRampDistanceStart,SmartGunSpiralRandomizeDirection,SmartGunSpreadMultiplier,SmartGunStartingAccuracy,SmartGunTargetAcquisitionRange,SmartGunTargetingRectangleSizeIncrease,SmartGunTimeToLockBreachComponentMultiplier,SmartGunTimeToLockChestComponentMultiplier,SmartGunTimeToLockHeadComponentMultiplier,SmartGunTimeToLockLegComponentMultiplier,SmartGunTimeToLockMechanicalComponentMultiplier,SmartGunTimeToLockVehicleComponentMultiplier,SmartGunTimeToLockWeakSpotComponentMultiplier,SmartGunTimeToMaxAccuracy,SmartGunTimeToRemoveOccludedTarget,SmartGunTrackBreachComponents,SmartGunTrackChestComponents,SmartGunTrackHeadComponents,SmartGunTrackLegComponents,SmartGunTrackMechanicalComponents,SmartGunTrackMultipleEntitiesInADS,SmartGunTrackVehicleComponents,SmartGunTrackWeakSpotComponents,SmartGunUseEvenDistributionTargeting,SmartGunUseTagLockTargeting,SmartGunUseTimeBasedAccuracy,SmartMod2_Velocity,SmartMod3_Zone,SmartTargetingDisruptionProbability,SmartTargetingShouldNotDisableCollision,SmartWeaponDamagePercentBonus,SmasherBossHackUploadProgressBumpMultiplier,SniperStaminaCostReduction,SpecialDamage,SpeedBoost,SpeedBoostMaxSpeed,Spread,SpreadAdsChangePerShot,SpreadAdsChargeMult,SpreadAdsDefaultX,SpreadAdsDefaultY,SpreadAdsFastSpeedMax,SpreadAdsFastSpeedMaxAdd,SpreadAdsFastSpeedMin,SpreadAdsFastSpeedMinAdd,SpreadAdsFullChargeMult,SpreadAdsMaxX,SpreadAdsMaxY,SpreadAdsMinX,SpreadAdsMinY,SpreadAnimation,SpreadChangePerShot,SpreadChargeMult,SpreadCrouchDefaultMult,SpreadCrouchMaxMult,SpreadDefaultX,SpreadDefaultY,SpreadEvenDistributionJitterSize,SpreadEvenDistributionRowCount,SpreadFastSpeedMax,SpreadFastSpeedMaxAdd,SpreadFastSpeedMin,SpreadFastSpeedMinAdd,SpreadFullChargeMult,SpreadMaxAI,SpreadMaxX,SpreadMaxY,SpreadMinX,SpreadMinY,SpreadPenalty,SpreadQuickhacksOnStart,SpreadRandomizeOriginPoint,SpreadResetSpeed,SpreadResetTimeThreshold,SpreadToken,SpreadUseCircularSpread,SpreadUseEvenDistribution,SpreadUseInAds,SpreadZeroOnFirstShot,SpreadingAttackConeAngle,SpreadingAttackDamageMultiplier,SpreadingAttackMaxJumps,SpreadingAttackMaxTargets,SpreadingAttackRange,StaggerDamageThreshold,StaggerDamageThresholdImpulse,StaggerDamageThresholdInCover,Stamina,StaminaAimingCost,StaminaCostReduction,StaminaCostToBlock,StaminaDamage,StaminaDecayDelayOnChange,StaminaDecayEnabled,StaminaDecayEndThrehold,StaminaDecayRate,StaminaDecayStartDelay,StaminaDecayStartThreshold,StaminaRatio,StaminaRegenBonusBlackmarket,StaminaRegenDelayOnChange,StaminaRegenEnabled,StaminaRegenEndThrehold,StaminaRegenRate,StaminaRegenRateAdd,StaminaRegenRateBase,StaminaRegenRateMult,StaminaRegenStartDelay,StaminaRegenStartThreshold,StaminaSprintDecayRate,StatModifierGroupLimit,StaticModifierMultiplier,Stealth,StealthHacksCostReduction,StealthHitDamageBonus,StealthHitDamageBonusModifierHelper,StealthHitDamageMultiplier,StealthMastery,StealthTrait01Stat,StealthWeakspotDamageMultiplier,StreetCred,StreetCredXPBonusMultiplier,Strength,StrengthAllocated,StrengthAvailable,StrengthSkill,StrengthSkillcheckBonus,StrongArmsStaminaCostReduction,StunApplicationRate,StunImmunity,StyleOverSubstanceCount,SubMachinegunStaminaCostReduction,SuicideHackMemoryCostReduction,Sway,SwayCenterMaximumAngleOffset,SwayCurvatureMaximumFactor,SwayCurvatureMinimumFactor,SwayInitialOffsetRandomFactor,SwayResetOnAimStart,SwaySideBottomAngleLimit,SwaySideMaximumAngleDistance,SwaySideMinimumAngleDistance,SwaySideStepChangeMaximumFactor,SwaySideStepChangeMinimumFactor,SwaySideTopAngleLimit,SwayStartBlendTime,SwayStartDelay,SwayTraversalTime,SystemCollapseImmunity,SystemCollapseMemoryCostReduction,TBHsBaseCoefficient,TBHsBaseSourceMultiplierCoefficient,TBHsCoverTraceLoSIncreaseSpeed,TBHsMinimumLineOfSightTime,TBHsReactionCooldownReduction,TBHsSensesTraceLoSIncreaseSpeed,TBHsVisibilityCooldown,TechBaseChargeThreshold,TechMaxChargeThreshold,TechMod1_EMPChance,TechMod3_ChargeTime,TechOverChargeThreshold,TechPierceChargeLevel,TechPierceDamageFactor,TechPierceEnabled,TechPierceHighlightsEnabled,TechPierceScanAngle,TechWeaponDamagePercentBonus,Tech_Central_Milestone_2_Discount,Tech_Central_Perk_2_2_Humanity,Tech_Master_Perk_3_Humanity,TechnicalAbility,TechnicalAbilityAllocated,TechnicalAbilityAvailable,TechnicalAbilitySkill,TechnicalAbilitySkillcheckBonus,ThermalDamage,ThermalDamageAdditiveMultiplier,ThermalDamageMax,ThermalDamageMin,ThermalDamageModifierHelper,ThermalDamagePercent,ThermalDamagePercentBonus,ThermalDamagePercentBonusModifierHelper,ThermalResistance,ThermalResistanceModifierHelper,ThreeOrMoreProgramsCooldownRedPerk,ThreeOrMoreProgramsMemoryRegPerk,ThrowMod1_CanReturn,ThrowMod1_ReturnChance,ThrowMod3_Armor_Pene,ThrowRecovery,TimeBankCharges,TimeBankRegenDelayOnChange,TimeBankRegenEnabled,TimeBankRegenEndThrehold,TimeBankRegenRate,TimeBankRegenStartDelay,TimeBankRegenStartThreshold,TimeDilationGenericDuration,TimeDilationGenericTimeScale,TimeDilationKerenzikovDuration,TimeDilationKerenzikovPlayerTimeScale,TimeDilationKerenzikovTimeScale,TimeDilationOnDodgesCooldownDuration,TimeDilationOnDodgesDuration,TimeDilationOnDodgesTimeScale,TimeDilationOnHealthDropCooldownDuration,TimeDilationOnHealthDropDuration,TimeDilationOnHealthDropTimeScale,TimeDilationSandevistanCooldownBase,TimeDilationSandevistanCooldownReduction,TimeDilationSandevistanDuration,TimeDilationSandevistanEnterCost,TimeDilationSandevistanRechargeDuration,TimeDilationSandevistanTimeScale,TimeDilationWhenEnteringCombatCooldownDuration,TimeDilationWhenEnteringCombatDuration,TimeDilationWhenEnteringCombatTimeScale,TranquilizerImmunity,TriggerDismembermentChance,TriggerWoundedChance,TurretFriendlyExtension,TurretShutdownExtension,TwoHandBluntStaminaCostReduction,TwoHandHammerStaminaCostReduction,UltimateHackSpread,UltimateHacksCostReduction,UltimateMemoryCostReduction,UnconsciousImmunity,UnequipAnimationDuration_Corpo,UnequipAnimationDuration_Gang,UnequipDuration,UnequipDuration_Corpo,UnequipDuration_Gang,UnequipItemTime_Corpo,UnequipItemTime_Gang,UnlockProgress,UpgradeCompensate,UpgradeCount,UpgradingCostReduction,UpgradingMaterialDropChance,UpgradingMaterialRandomGrantChance,UpgradingMaterialRetrieveChance,UploadQuickHackMod,ValentinosFrenzy_Duration,VehicleDamagePercentBonus,VehicleDamageQualityDivisor,VehicleMinHealthPercentWhenDamaged,VehicleMissileLauncherBaseCharges,VehicleMissileLauncherCharges,VehicleMissileLauncherChargesRegenBegins,VehicleMissileLauncherChargesRegenDelayOnChange,VehicleMissileLauncherChargesRegenEnds,VehicleMissileLauncherChargesRegenRate,VehicleMissileLauncherChargesRegenStartDelay,VehicleMissileLauncherLockOnTime,VehicleMissileLauncherMaxCharges,VehicleMissileLauncherProjectilesPerCharge,VehicleMissileLauncherRechargeDuration,VehicleMissileLauncherRegenEnabled,VehicleMissileLauncherSalvoCharges,VendorBuyPriceDiscount,VendorSellPriceDiscount,Visibility,VisibilityReduction,VisibilityReductionModifierHelper,VisualStimRangeMultiplier,VulnerabilityExtension,VulnerableImmunity,WallRunHorSpeedToEnterMin,WallRunStrafeAngleMax,WallRunTimeMax,WallRunVertSpeedToEnterMax,WasItemUpgraded,WasQuickHacked,WeakspotDamageMultiplier,WeaponEvolutionToStaminaCost,WeaponHasAutoloader,WeaponNoise,WeaponPosAdsX,WeaponPosAdsY,WeaponPosAdsZ,WeaponPosX,WeaponPosY,WeaponPosZ,WeaponRotAdsX,WeaponRotAdsY,WeaponRotAdsZ,WeaponRotX,WeaponRotY,WeaponRotZ,WeaponSwapDuration,WeaponTypeToStaminaCost,WeaponVFX_BulletFxScaleFullAutoRandRange,WeaponVFX_BulletFxScaleFullAutoRandStart,WeaponVFX_BulletFxScaleFullAutoRandomization,WeaponVFX_DecalFxScale,WeaponVFX_MuzzleFxScale,WeaponVFX_ProjectileFxScale,WeaponVFX_ShellsFxScale,WeaponVFX_TracerFxScale,WeaponVehicleDamagePercentBonus,Weight,WoundHeadDamageThreshold,WoundLArmDamageThreshold,WoundLLegDamageThreshold,WoundRArmDamageThreshold,WoundRLegDamageThreshold,WoundedImmunity,XPbonusMultiplier,ZoomLevel,CPO_Armor,CPO_NPC_Importance,Count,Invalid",0],
+["gamedataStatType_1300DEPRECATED",2,0,"Acceleration,Accuracy,Adrenaline,AimFOV,AimInTime,AimOffset,AimOutTime,AllowMovementInput,AllowRotation,Armor,Assault,AssaultMastery,AssaultTrait01Stat,Athletics,AthleticsMastery,AthleticsTrait01Stat,AttackPenetration,AttackSpeed,AttackSpeedPercent,AttacksNumber,AttacksPerSecond,AttacksPerSecondBase,AudioLocomotionStimRangeMultiplier,AudioStimRangeMultiplier,AutoReveal,AutocraftDuration,AutomaticReplenishment,AutomaticUploadPerk,BaseChargeTime,BaseDamage,BaseDamageMax,BaseDamageMin,BerserkArmorBonus,BerserkCooldownBase,BerserkCooldownReduction,BerserkDurationBase,BerserkHealthRegenBonus,BerserkMeleeDamageBonus,BerserkRecoilReduction,BerserkResistancesBonus,BerserkShockwaveDamage,BerserkShockwaveRangeBonus,BerserkSwayReduction,BleedingApplicationRate,BleedingImmunity,BlindImmunity,BlindResistance,BlockFactor,BlockLocomotionWhenLeaningOutOfCover,BlockReduction,BonusChargeDamage,BonusDPS,BonusDamageAgainstElites,BonusDamageAgainstMechanicals,BonusDamageAgainstRares,BonusQuickHackDamage,BonusRicochetDamage,Brake,BrakeDot,Brawling,BrawlingMastery,BrawlingTrait01Stat,BufferSize,BulletMagnetismDefaultAngle,BulletMagnetismHighVelocityAngle,BulletPseudoPierceHitVFxChance,BulletSurroundingHitVFxChance,BurningApplicationRate,BurningImmunity,BurningRegenStamina,CPUPower,CallReinforcement,CameraShutdownExtension,CanAerialTakedown,CanAimWhileDodging,CanAskToFollowOrder,CanAskToHolsterWeapon,CanAutomaticallyDisassembleJunk,CanAutomaticallyRestoreKnives,CanBleedingCriticallyHit,CanBleedingSlowTarget,CanBlindQuickHack,CanBlock,CanBreatheUnderwater,CanBuffCamoQuickHack,CanBuffMechanicalsOnTakeControl,CanBuffSturdinessQuickHack,CanBurningCriticallyHit,CanCallDrones,CanCallReinforcements,CanCatchUp,CanCatchUpDistance,CanCharge,CanChargedShoot,CanCloseCombat,CanCommsCallInQuickHack,CanCommsCallOutQuickHack,CanCommsNoiseQuickHack,CanControlFullyChargedWeapon,CanCraftEpicItems,CanCraftFromInventory,CanCraftLegendaryItems,CanCraftRareItems,CanCraftTechAmmunition,CanCrouch,CanCyberwareMalfunctionQuickHack,CanDash,CanDataMineQuickHack,CanDealFullDamageToArmored,CanDeathQuickHack,CanDisassemble,CanDisassembleConsumables,CanDisassembleGadgets,CanDropWeapon,CanElectrocuteNullifyStats,CanElectrocuteRoot,CanExitWSOnSoundStimuli,CanExplodeQuickHack,CanFastTravelWhileEncumbered,CanFullyChargeWeapon,CanGrab,CanGrappleAndroids,CanGrappleSilently,CanGrenadeLaunch,CanGrenadeQuickHack,CanGrenadesCriticallyHit,CanGrenadesDealExternalDamage,CanGuardBreak,CanHeartattackQuickHack,CanIgnoreArmorDamageReduction,CanIgnoreStamina,CanInstallTechMods,CanJamWeaponQuickHack,CanJump,CanLandSilently,CanLegendaryCraftedWeaponsBeBoosted,CanLocomotionMalfunctionQuickHack,CanMadnessQuickHack,CanMalfunctionQuickHack,CanMeleeBerserk,CanMeleeDash,CanMeleeInfinitelyCombo,CanMeleeLeap,CanMeleeLeapTakedown,CanOverchargeWeapon,CanOverheatQuickHack,CanOverloadQuickHack,CanOverrideAttitudeQuickHack,CanOverrideAuthorizationQuickHack,CanParry,CanPickUpBodyAfterTakedown,CanPickUpWeapon,CanPingQuickHack,CanPlayerBoostConsumables,CanPlayerBoostGrenades,CanPoisonLowerArmor,CanPoisonSlow,CanPreciseShoot,CanPushBack,CanPushFromGrapple,CanQuickHackCriticallyHit,CanQuickMeleeStagger,CanQuickhack,CanQuickhackHealPuppet,CanQuickhackTransferBetweenEnemies,CanRegenInCombat,CanRemoveModsFromClothing,CanRemoveModsFromWeapons,CanResurrectAllies,CanRetrieveModsFromDisassemble,CanRunSilently,CanSandevistanSprintHarass,CanScrapPartsFromMechanicals,CanSeeGrenadeRadius,CanSeeRicochetVisuals,CanSeeThroughWalls,CanShareThreatsWithPlayer,CanShootWhileCarryingBody,CanShootWhileDodging,CanShootWhileGrappling,CanShootWhileMoving,CanShootWhileVaulting,CanSilentKill,CanSmartShoot,CanSprint,CanSprintHarass,CanSprintWhileCarryingBody,CanSuicideQuickHack,CanSwitchWeapon,CanTakeControlQuickHack,CanTakedownLethally,CanTakedownSilently,CanTaunt,CanThrowWeapon,CanUpgradeFromInventory,CanUpgradeToLegendaryQuality,CanUseAntiStun,CanUseBiohazardGrenades,CanUseCloseRing,CanUseCombatStims,CanUseConsumables,CanUseCoolingSystem,CanUseCovers,CanUseCuttingGrenades,CanUseEMPGrenades,CanUseExtremeRing,CanUseFarRing,CanUseFlashbangGrenades,CanUseFragGrenades,CanUseGrenades,CanUseHolographicCamo,CanUseIncendiaryGrenades,CanUseLeftHand,CanUseLegs,CanUseMantisBlades,CanUseMediumRing,CanUseMeleeRing,CanUseOpticalCamo,CanUsePainInhibitors,CanUsePersonalSoundSilencer,CanUseProjectileLauncher,CanUseReconGrenades,CanUseRetractableShield,CanUseRightHand,CanUseShootingSpots,CanUseStaticCamo,CanUseStrongArms,CanUseTakedowns,CanUseTerrainCamo,CanUseZoom,CanWalkSilently,CanWallStick,CanWeaponBlock,CanWeaponBlockAttack,CanWeaponComboAttack,CanWeaponCriticallyHit,CanWeaponCrouchAttack,CanWeaponDash,CanWeaponDeflect,CanWeaponIgnoreArmor,CanWeaponInfinitlyCombo,CanWeaponJumpAttack,CanWeaponLeap,CanWeaponMalfunctionQuickHack,CanWeaponReload,CanWeaponReloadWhileInactive,CanWeaponReloadWhileSliding,CanWeaponReloadWhileSprinting,CanWeaponReloadWhileVaulting,CanWeaponSafeAttack,CanWeaponShoot,CanWeaponShootWhileSliding,CanWeaponShootWhileSprinting,CanWeaponShootWhileVaulting,CanWeaponSnapToLimbs,CanWeaponSprintAttack,CanWeaponStrongAttack,CanWeaponTriggerHeadshot,CannotBeDetectedWhileSubmerged,CannotBeHealed,CannotSprintHarass,CarryCapacity,CausingPanicReducesUltimateHacksCost,Charge,ChargeDischargeTime,ChargeFullMultiplier,ChargeMaxTimeInChargedState,ChargeMultiplier,ChargeReadyPercentage,ChargeShouldFireWhenReady,ChargeTime,ChemicalDamage,ChemicalDamageMax,ChemicalDamageMin,ChemicalDamagePercent,ChemicalResistance,ClimbSpeedModifier,ClipTimesCycle,ClipTimesCycleBase,ClipTimesCyclePlusReload,ClipTimesCyclePlusReloadBase,CloudComputingTraps,ColdBlood,ColdBloodBuffBonus,ColdBloodMastery,ColdBloodMaxDuration,ColdBloodMaxStacks,ColdBloodTrait01,CombatHacking,CombatHackingMastery,CommsNoiseJamOnQuickhack,Cool,Crafting,CraftingBonusArmorValue,CraftingBonusConsumableDuration,CraftingBonusGrenadeDamage,CraftingBonusWeaponDamage,CraftingCostReduction,CraftingItemLevelBoost,CraftingMastery,CraftingMaterialDropChance,CraftingMaterialRandomGrantChance,CraftingMaterialRetrieveChance,CraftingTrait01,CritChance,CritChanceTimeCritDamage,CritDPSBonus,CritDamage,CyberwareCooldownReduction,CycleTime,CycleTimeAimBlockDuration,CycleTimeAimBlockStart,CycleTimeBase,CycleTimeBonus,CycleTimeShootingMult,CycleTimeShootingMultPeriod,CycleTime_Burst,CycleTime_BurstMaxCharge,CycleTime_BurstSecondary,CycleTriggerModeTime,DPS,DamageFalloffDisabled,DamageHackSpread,DamagePerHit,DamageReductionDamageOverTime,DamageReductionExplosion,DashAttackStaminaCostReduction,DataLeakTraps,DealsChemicalDamage,DealsElectricDamage,DealsPhysicalDamage,DealsThermalDamage,Deceleration,DefeatedHeadDamageThreshold,DefeatedLArmDamageThreshold,DefeatedLLegDamageThreshold,DefeatedRArmDamageThreshold,DefeatedRLegDamageThreshold,DefeatingEnemiesReduceHacksCost,Demolition,DemolitionMastery,DemolitionTrait01Stat,Detection,DeviceMemoryCostReduction,DisableCyberwareOnBurning,DisassemblingIngredientsDoubleBonus,DisassemblingMaterialQualityObtainChance,DismHeadDamageThreshold,DismLArmDamageThreshold,DismLLegDamageThreshold,DismRArmDamageThreshold,DismRLegDamageThreshold,DoNotCheckFriendlyFireMadnessPassive,DummyResistanceStat,Durability,DurationBonusBleeding,DurationBonusBurning,DurationBonusElectrified,DurationBonusPoisoned,DurationBonusQuickhack,DurationBonusStun,EMPImmunity,EffectiveDPS,EffectiveDamagePerHit,EffectiveDamagePerHitMax,EffectiveDamagePerHitMin,EffectiveDamagePerHitTimesAttacksPerSecond,EffectiveRange,ElectricDamage,ElectricDamageMax,ElectricDamageMin,ElectricDamagePercent,ElectricResistance,ElectrocuteImmunity,ElectrocutedApplicationRate,ElementalDamagePerHit,ElementalResistanceMultiplier,EmptyReloadTime,Engineering,EngineeringMastery,EngineeringTrait01,EquipActionDuration_Corpo,EquipActionDuration_Gang,EquipAnimationDuration_Corpo,EquipAnimationDuration_Gang,EquipDuration,EquipDuration_First,EquipItemTime_Corpo,EquipItemTime_Gang,Evasion,ExplosionKillsRecudeUltimateHacksCost,FFInputLock,FallDamageReduction,FearOnQuickHackKill,FullAutoOnFullCharge,Gunslinger,GunslingerMastery,GunslingerTrait01Stat,HackedEnemiesGetDamagedByFriendlyFire,HackedEnemyArmorReduction,Hacking,HackingMastery,HackingPenetration,HackingResistance,HackingResistanceUltimate,HasAdditionalSplinterSlot,HasAheadTargeting,HasAirHover,HasAirThrusters,HasAutoReloader,HasAutomaticReplenishment,HasAutomaticTagging,HasBerserk,HasBleedImmunity,HasBlindImmunity,HasBoostedCortex,HasBurningBuffs,HasCameraLinking,HasChargeJump,HasCritImmunity,HasCyberdeck,HasCybereye,HasDodge,HasDodgeAir,HasDoubleJump,HasElectricCoating,HasElectroPlating,HasExtendedHitReactionImmunity,HasFireproofSkin,HasGPS,HasGlowingTattoos,HasGraphiteTissue,HasHackingInteractions,HasHealingReapplication,HasHealthMonitorBomb,HasHostileHackImmunity,HasICELevelBooster,HasInfravision,HasJuiceInjector,HasKerenzikov,HasKerenzikovSlide,HasKers,HasLinkToBountySystem,HasLoweringPerception,HasMadnessLvl4Passive,HasMajorQuickhackResistance,HasMechanicalControl,HasMeleeImmunity,HasMeleeTargeting,HasMetabolicEnhancer,HasPoisonHeal,HasPoisonImmunity,HasPowerGrip,HasQuickhackResistance,HasRemoteBotAccessPointBreach,HasSandevistan,HasSandevistanTier1,HasSandevistanTier2,HasSandevistanTier3,HasSecondHeart,HasSelfHealingSkin,HasSmartLink,HasSpiderBotControl,HasStunImmunity,HasSubdermalArmor,HasSuperheroFall,HasThermovision,HasTimedImmunity,HasToxicCleanser,HasWallRunSkill,HeadshotDamageMultiplier,HeadshotImmunity,Health,HealthInCombatRegenDelayOnChange,HealthInCombatRegenEnabled,HealthInCombatRegenEndThreshold,HealthInCombatRegenRate,HealthInCombatRegenRateAdd,HealthInCombatRegenRateBase,HealthInCombatRegenRateMult,HealthInCombatRegenStartThreshold,HealthInCombatStartDelay,HealthMonitorCooldownDuration,HealthOutOfCombatRegenDelayOnChange,HealthOutOfCombatRegenEnabled,HealthOutOfCombatRegenEndThreshold,HealthOutOfCombatRegenRate,HealthOutOfCombatRegenRateAdd,HealthOutOfCombatRegenRateBase,HealthOutOfCombatRegenRateMult,HealthOutOfCombatRegenStartThreshold,Hearing,HeavyAttacksNumber,HighlightAccessPoint,HitDismembermentFactor,HitReactionDamageHealthFactor,HitReactionFactor,HitTimerAfterDefeated,HitTimerAfterImpact,HitTimerAfterImpactMelee,HitTimerAfterKnockdown,HitTimerAfterPain,HitTimerAfterStagger,HitTimerAfterStaggerMelee,HitWoundsFactor,HoldDuration,HoldEnterDuration,HoldTimeoutDuration,HolographicSkinCooldownDuration,HolographicSkinDuration,IconicItemUpgraded,ImpactDamageThreshold,ImpactDamageThresholdImpulse,ImpactDamageThresholdInCover,Intelligence,IsAggressive,IsBalanced,IsBlocking,IsCautious,IsDefensive,IsDeflecting,IsDodgeStaminaFree,IsDodging,IsFastMeleeArchetype,IsFastRangedArchetype,IsGenericMeleeArchetype,IsGenericRangedArchetype,IsHeavyRangedArchetype,IsInvulnerable,IsItemBroken,IsItemCracked,IsItemCrafted,IsItemIconic,IsItemUpgraded,IsManBig,IsManMassive,IsMechanical,IsNetrunnerArchetype,IsNotSlowedDuringADS,IsNotSlowedDuringBlock,IsNotSlowedDuringReload,IsReckless,IsShotgunnerArchetype,IsSniperArchetype,IsSprintStaminaFree,IsStrongMeleeArchetype,IsTechieArchetype,IsTier1Archetype,IsTier2Archetype,IsTier3Archetype,IsTier4Archetype,IsWeakspot,IsWeaponLethal,ItemArmor,ItemLevel,ItemRequiresElectroPlating,ItemRequiresPowerGrip,ItemRequiresSmartLink,JumpHeight,Kenjutsu,KenjutsuMastery,KenjutsuTrait01Stat,KnockdownDamageThreshold,KnockdownDamageThresholdImpulse,KnockdownDamageThresholdInCover,KnockdownImmunity,KnockdownImpulse,Level,LimbHealth,LinearDirectionUpdateMax,LinearDirectionUpdateMaxADS,LinearDirectionUpdateMin,LinearDirectionUpdateMinADS,LowerActiveCooldownOnDefeat,LowerHackingResistanceOnHack,MagazineCapacity,MagazineCapacityBase,MagazineCapacityBonus,MaxDuration,MaxPercentDamageTakenPerHit,MaxSpeed,MaxStacks,MaxStacksBonusBleeding,MaxStacksBonusBurning,MaximumRange,MechanicalsBuffDPSBonus,MeleeAttackDuration,Memory,MemoryCostModifier,MemoryCostReduction,MemoryInCombatRegenDelayOnChange,MemoryInCombatRegenEnabled,MemoryInCombatRegenEndThreshold,MemoryInCombatRegenRate,MemoryInCombatRegenRateAdd,MemoryInCombatRegenRateBase,MemoryInCombatRegenRateMult,MemoryInCombatRegenStartThreshold,MemoryInCombatStartDelay,MemoryOutOfCombatRegenDelayOnChange,MemoryOutOfCombatRegenEnabled,MemoryOutOfCombatRegenEndThreshold,MemoryOutOfCombatRegenRate,MemoryOutOfCombatRegenRateAdd,MemoryOutOfCombatRegenRateBase,MemoryOutOfCombatRegenRateMult,MemoryOutOfCombatRegenStartThreshold,MemoryOutOfCombatStartDelay,MemoryTrackerCooldownDuration,MemoryWipeImmunity,MinSpeed,MinigameBufferExtension,MinigameMaterialsEarned,MinigameMemoryRegenPerk,MinigameMoneyMultiplier,MinigameNextInstanceBufferExtensionPerk,MinigameShardChanceMultiplier,MinigameTimeLimitExtension,MinigameTrapsPossibilityChance,NPCAnimationTime,NPCCorpoEquipItemDuration,NPCCorpoUnequipItemDuration,NPCDamage,NPCEquipItemDuration,NPCGangEquipItemDuration,NPCGangUnequipItemDuration,NPCLoopDuration,NPCRecoverDuration,NPCStartupDuration,NPCUnequipItemDuration,NPCUploadTime,NoJam,NumShotsInBurst,NumShotsInBurstMaxCharge,NumShotsInBurstSecondary,NumShotsToFire,NumberIgnoredTraps,Overheat,Oxygen,PartArmor,PenetrationHealth,PersonalityAggressive,PersonalityCuriosity,PersonalityDisgust,PersonalityFear,PersonalityFunny,PersonalityJoy,PersonalitySad,PersonalityShock,PersonalitySurprise,PhoneCallDuration,PhysicalDamage,PhysicalDamageMax,PhysicalDamageMin,PhysicalDamagePercent,PhysicalImpulse,PhysicalResistance,PoisonImmunity,PoisonRegenHealth,PoisonedApplicationRate,PowerLevel,PreFireTime,PrefersCovers,PrefersShootingSpots,Price,ProjectilesPerShot,ProjectilesPerShotBase,ProjectilesPerShotBonus,Quality,Quantity,QuickHackDuration,QuickHackDurationExtension,QuickHackImmunity,QuickHackResistancesMod,QuickHackSpreadDistance,QuickHackSpreadNumber,QuickHackSuddenDeathChance,QuickHackUpload,QuickhackExtraDamageMultiplier,QuickhackShield,QuickhacksCooldownReduction,RandomCurveInput,Range,Recoil,RecoilAllowSway,RecoilAlternateDir,RecoilAlternateDirADS,RecoilAngle,RecoilAngleADS,RecoilAnimation,RecoilChargeMult,RecoilChargeMultADS,RecoilCycleSize,RecoilCycleSizeADS,RecoilCycleTime,RecoilCycleTimeADS,RecoilDelay,RecoilDir,RecoilDirADS,RecoilDirPlanCycleRandDir,RecoilDirPlanCycleRandDirADS,RecoilDirPlanCycleRandRangeDir,RecoilDirPlanCycleRandRangeDirADS,RecoilDirPlanSequence,RecoilDirPlanSequenceADS,RecoilDriftRandomRangeMax,RecoilDriftRandomRangeMin,RecoilEnableCycleX,RecoilEnableCycleXADS,RecoilEnableCycleY,RecoilEnableCycleYADS,RecoilEnableLinearX,RecoilEnableLinearXADS,RecoilEnableLinearY,RecoilEnableLinearYADS,RecoilEnableScaleX,RecoilEnableScaleXADS,RecoilEnableScaleY,RecoilEnableScaleYADS,RecoilFullChargeMult,RecoilFullChargeMultADS,RecoilHoldDuration,RecoilHoldDurationADS,RecoilKickMax,RecoilKickMaxADS,RecoilKickMin,RecoilKickMinADS,RecoilMagForFullDrift,RecoilMaxLength,RecoilMaxLengthADS,RecoilRecoveryMinSpeed,RecoilRecoveryMinSpeedADS,RecoilRecoverySpeed,RecoilRecoverySpeedADS,RecoilRecoveryTime,RecoilRecoveryTimeADS,RecoilScaleMax,RecoilScaleMaxADS,RecoilScaleTime,RecoilScaleTimeADS,RecoilSpeed,RecoilSpeedADS,RecoilTime,RecoilTimeADS,RecoilUseDifferentStatsInADS,Reflexes,RefreshesPingOnQuickhack,RegenerateHPMinigamePerk,ReloadAmount,ReloadEndTime,ReloadTime,ReloadTimeBase,ReloadTimeBonus,RemoveAllStacksWhenDurationEnds,RemoveColdBloodStacksOneByOne,RemoveSprintOnQuickhack,ReprimandEscalation,RestoreMemoryOnDefeat,RevealNetrunnerWhenHacked,RicochetChance,RicochetCount,RicochetMaxAngle,RicochetMinAngle,RicochetTargetSearchAngle,SandevistanDashShoot,ScanDepth,ScanTimeReduction,ScopeFOV,ScopeOffset,ScrapItemChance,SharedCacheTraps,ShootingOffsetAI,ShortCircuitOnCriticalHit,ShorterChains,ShotDelay,SlideWhenLeaningOutOfCover,SmartGunAddSpiralTrajectory,SmartGunAdsLockingAnglePitch,SmartGunAdsLockingAngleYaw,SmartGunAdsMaxLockedTargets,SmartGunAdsTagLockAnglePitch,SmartGunAdsTagLockAngleYaw,SmartGunAdsTargetableAnglePitch,SmartGunAdsTargetableAngleYaw,SmartGunAdsTimeToLock,SmartGunAdsTimeToUnlock,SmartGunEvenDistributionPeriod,SmartGunHipLockingAnglePitch,SmartGunHipLockingAngleYaw,SmartGunHipMaxLockedTargets,SmartGunHipTagLockAnglePitch,SmartGunHipTagLockAngleYaw,SmartGunHipTargetableAnglePitch,SmartGunHipTargetableAngleYaw,SmartGunHipTimeToLock,SmartGunHipTimeToUnlock,SmartGunHitProbability,SmartGunHitProbabilityMultiplier,SmartGunMissDelay,SmartGunMissRadius,SmartGunNPCApplySpreadAtHitplane,SmartGunNPCLockOnTime,SmartGunNPCLockTimeout,SmartGunNPCLockingAnglePitch,SmartGunNPCLockingAngleYaw,SmartGunNPCProjectileStartingOrientationAngleOffset,SmartGunNPCProjectileVelocity,SmartGunNPCShootProjectilesOnlyStraight,SmartGunNPCSpreadMultiplier,SmartGunNPCTrajectoryCurvatureMultiplier,SmartGunPlayerProjectileVelocity,SmartGunProjectileVelocityVariance,SmartGunSpiralCycleTimeMax,SmartGunSpiralCycleTimeMin,SmartGunSpiralRadius,SmartGunSpiralRampDistanceEnd,SmartGunSpiralRampDistanceStart,SmartGunSpiralRandomizeDirection,SmartGunSpreadMultiplier,SmartGunStartingAccuracy,SmartGunTargetAcquisitionRange,SmartGunTimeToMaxAccuracy,SmartGunTimeToRemoveOccludedTarget,SmartGunTrackAllBodyparts,SmartGunTrackHeadComponents,SmartGunTrackLegComponents,SmartGunTrackMechanicalComponents,SmartGunTrackMultipleEntitiesInADS,SmartGunUseEvenDistributionTargeting,SmartGunUseTagLockTargeting,SmartGunUseTimeBasedAccuracy,SmartTargetingDisruptionProbability,SpecialDamage,SpeedBoost,SpeedBoostMaxSpeed,Spread,SpreadAdsChangePerShot,SpreadAdsChargeMult,SpreadAdsDefaultX,SpreadAdsDefaultY,SpreadAdsFastSpeedMax,SpreadAdsFastSpeedMaxAdd,SpreadAdsFastSpeedMin,SpreadAdsFastSpeedMinAdd,SpreadAdsFullChargeMult,SpreadAdsMaxX,SpreadAdsMaxY,SpreadAdsMinX,SpreadAdsMinY,SpreadAnimation,SpreadChangePerShot,SpreadChargeMult,SpreadCrouchDefaultMult,SpreadCrouchMaxMult,SpreadDefaultX,SpreadDefaultY,SpreadEvenDistributionJitterSize,SpreadEvenDistributionRowCount,SpreadFastSpeedMax,SpreadFastSpeedMaxAdd,SpreadFastSpeedMin,SpreadFastSpeedMinAdd,SpreadFullChargeMult,SpreadMaxAI,SpreadMaxX,SpreadMaxY,SpreadMinX,SpreadMinY,SpreadRandomizeOriginPoint,SpreadResetSpeed,SpreadResetTimeThreshold,SpreadUseCircularSpread,SpreadUseEvenDistribution,SpreadUseInAds,SpreadZeroOnFirstShot,StaggerDamageThreshold,StaggerDamageThresholdImpulse,StaggerDamageThresholdInCover,Stamina,StaminaCostReduction,StaminaCostToBlock,StaminaDamage,StaminaRegenDelayOnChange,StaminaRegenEnabled,StaminaRegenEndThrehold,StaminaRegenRate,StaminaRegenRateAdd,StaminaRegenRateBase,StaminaRegenRateMult,StaminaRegenStartDelay,StaminaRegenStartThreshold,StaminaSprintDecayRate,StatModifierGroupLimit,Stealth,StealthHacksCostReduction,StealthHitDamageMultiplier,StealthMastery,StealthTrait01Stat,StealthWeakspotDamageMultiplier,StreetCred,Strength,StunImmunity,Sway,SwayCenterMaximumAngleOffset,SwayCurvatureMaximumFactor,SwayCurvatureMinimumFactor,SwayInitialOffsetRandomFactor,SwayResetOnAimStart,SwaySideBottomAngleLimit,SwaySideMaximumAngleDistance,SwaySideMinimumAngleDistance,SwaySideStepChangeMaximumFactor,SwaySideStepChangeMinimumFactor,SwaySideTopAngleLimit,SwayStartBlendTime,SwayStartDelay,SwayTraversalTime,SystemCollapseImmunity,TBHsBaseCoefficient,TBHsBaseSourceMultiplierCoefficient,TBHsCoverTraceLoSIncreaseSpeed,TBHsMinimumLineOfSightTime,TBHsSensesTraceLoSIncreaseSpeed,TBHsVisibilityCooldown,TechBaseChargeThreshold,TechMaxChargeThreshold,TechOverChargeThreshold,TechPierceChargeLevel,TechPierceEnabled,TechnicalAbility,ThermalDamage,ThermalDamageMax,ThermalDamageMin,ThermalDamagePercent,ThermalResistance,ThreeOrMoreProgramsCooldownRedPerk,ThreeOrMoreProgramsMemoryRegPerk,TimeDilationGenericDuration,TimeDilationGenericTimeScale,TimeDilationKerenzikovDuration,TimeDilationKerenzikovPlayerTimeScale,TimeDilationKerenzikovTimeScale,TimeDilationOnDodgesCooldownDuration,TimeDilationOnDodgesDuration,TimeDilationOnDodgesTimeScale,TimeDilationOnHealthDropCooldownDuration,TimeDilationOnHealthDropDuration,TimeDilationOnHealthDropTimeScale,TimeDilationSandevistanCooldownBase,TimeDilationSandevistanCooldownReduction,TimeDilationSandevistanDuration,TimeDilationSandevistanTimeScale,TimeDilationWhenEnteringCombatCooldownDuration,TimeDilationWhenEnteringCombatDuration,TimeDilationWhenEnteringCombatTimeScale,TranquilizerImmunity,TriggerDismembermentChance,TriggerWoundedChance,TurretFriendlyExtension,TurretShutdownExtension,UltimateHackSpread,UltimateHacksCostReduction,UltimateMemoryCostReduction,UnconsciousImmunity,UnequipAnimationDuration_Corpo,UnequipAnimationDuration_Gang,UnequipDuration,UnequipDuration_Corpo,UnequipDuration_Gang,UnequipItemTime_Corpo,UnequipItemTime_Gang,UnlockProgress,UpgradingCostReduction,UpgradingMaterialDropChance,UpgradingMaterialRandomGrantChance,UpgradingMaterialRetrieveChance,UploadQuickHackMod,Visibility,VisualStimRangeMultiplier,VulnerabilityExtension,WallRunHorSpeedToEnterMin,WallRunStrafeAngleMax,WallRunTimeMax,WallRunVertSpeedToEnterMax,WasItemUpgraded,WasQuickHacked,WeakspotDamageMultiplier,WeaponHasAutoloader,WeaponNoise,WeaponPosAdsX,WeaponPosAdsY,WeaponPosAdsZ,WeaponPosX,WeaponPosY,WeaponPosZ,WeaponRotAdsX,WeaponRotAdsY,WeaponRotAdsZ,WeaponRotX,WeaponRotY,WeaponRotZ,Weight,WoundHeadDamageThreshold,WoundLArmDamageThreshold,WoundLLegDamageThreshold,WoundRArmDamageThreshold,WoundRLegDamageThreshold,ZoomLevel,CPO_Armor,CPO_NPC_Importance,Count,Invalid",0],
+["gamedataStatusEffectAIBehaviorFlag",2,0,"AcceptsAdditives,InterruptsForcedBehavior,InterruptsSamePriorityTask,None,OverridesSelf,Count,Invalid",0],
+["gamedataStatusEffectAIBehaviorType",2,0,"Basic,None,Stoppable,Unstoppable,Count,Invalid",0],
+["gamedataStatusEffectType",2,0,"AndroidTurnOff,AndroidTurnOn,Berserk,Berserker,BlackwallHack,Bleeding,Blind,BlockCoverVisibilityReduction,BlockTargetingPlayer,BrainMelt,Burning,Cloaked,CommsCall,CommsNoise,Crippled,DamageBurst,Deafened,Defeated,DefeatedWithRecover,EMP,Electrocuted,Exhausted,ForceShoot,Grapple,Housing,Jam,JamCommuniations,Kill,Knockdown,Madness,MagnetDeviceNPC,MechWeaponsDown,MeleeInvulnerability,Misc,MuteAudioStims,NetwatcherHackStage1,NetwatcherHackStage2,NetwatcherHackStage3,Overheat,Overload,Pain,PassiveBuff,PassiveDebuff,PlayerCooldown,Poisoned,QuickHackFreezeLocomotion,QuickHackStaggerCyberware,QuickHackStaggerLocomotion,QuickHackStaggerWeapon,Quickhack,Regeneration,Sandevistan,SetFriendly,Sleep,SoftKill,Stagger,StrongArmsActive,Stunned,SuicideHack,SystemCollapse,Unconscious,UncontrolledMovement,VehicleKnockdown,WeakspotOverload,Wounded,CPOShocked,Count,Invalid",0],
+["gamedataStatusEffectVariation",2,0,"Bike,Default,Vehicle,Count,Invalid",0],
+["gamedataStimPriority",2,0,"High,Low,Count,Invalid",0],
+["gamedataStimPropagation",2,0,"Audio,Visual,Count,Invalid",0],
+["gamedataStimTargets",2,0,"All,Puppets,Vehicles,Count,Invalid",0],
+["gamedataStimType",2,0,"AimingAt,Alarm,AreaEffect,AskToFollowOrder,Attention,AudioEnemyPing,Bullet,Bump,Call,CarAlarm,CarryBody,Combat,CombatCall,CombatHit,CombatWhistle,CrimeWitness,CrowdIllegalAction,DeadBody,DeviceExplosion,Distract,DodgeVehicle,Driving,Dying,EnvironmentalHazard,Explosion,FootStepRegular,FootStepSprint,GrenadeLanded,Gunshot,Hacked,HijackVehicle,IllegalAction,IllegalActionNoCombat,IllegalInteraction,LandingHard,LandingRegular,LandingVeryHard,MeleeAttack,MeleeHit,OpeningDoor,ProjectileDistraction,Provoke,Recon,ReevaluateDetectionOverwrite,Reload,Reprimand,ReprimandFinalWarning,Scream,SecurityBreach,SilencedGunshot,SilentAlarm,SoundDistraction,SpreadFear,StopedAiming,Terror,TooCloseDistance,UndeadCall,VehicleHit,VehicleHorn,VisualDistract,WarningDistance,WeaponDisplayed,WeaponHolstered,WeaponSafe,Whistle,Count,Invalid",0],
+["gamedataSubCharacter",2,0,"Flathead,Count,Invalid",0],
+["gamedataTrackingMode",2,0,"BeliefPosition,LastKnownPosition,RealPosition,SharedBeliefPosition,SharedLastKnownPosition,Count,Invalid",0],
+["gamedataTraitType",2,0,"AssaultTrait01,AthleticsTrait01,BrawlingTrait01,ColdBloodTrait01,CombatHackingTrait01,CraftingTrait01,DemolitionTrait01,EngineeringTrait01,GunslingerTrait01,HackingTrait01,KenjutsuTrait01,StealthTrait01,Count,Invalid",0],
+["gamedataTriggerMode",2,0,"Burst,Charge,FullAuto,Lock,SemiAuto,Windup,Count,Invalid",0],
+["gamedataTweakDBType",2,0,"Invalid,ForeignKey,Int,Float,Bool,String,CName,ResRef,LocKey,Color,Vector2,Vector3,EulerAngles,Quaternion",0],
+["gamedataUICondition",2,0,"InEyesSubMenu,InHandsSubMenu,InSubMenu,IsIntroFinished,IsSetEquippingSubMenu,Visible,Count,Invalid",0],
+["gamedataUIIconCensorFlag",2,0,"Drugs,Gore,Homosexuality,None,Nudity,OverSexualised,Religion,Suggestive,Count,Invalid",0],
+["gamedataUINameplateDisplayType",2,0,"AfterScan,Always,Default,Never,Count,Invalid",0],
+["gamedataVariableNodeVariableValueDeriveInfo",0,0,"NotDerived,ArrayAddition",0],
+["gamedataVehicleManufacturer",2,0,"Arch,Archer,Aurochs,Brennan,Chevillon,Delamain,Herrera,Kaukaz,Mahir,Makigai,Militech,Mizutani,Porsche,Quadra,Rayfield,Seamurai,Thorton,Villefort,Yaiba,Zetatech,Count,Invalid",0],
+["gamedataVehicleModel",2,0,"Aerondight,Alvarado,Basilisk,Bratsk,Colby,Columbus,Cortes,Deleon,Emperor,Galena,GalenaNomad,Hearse,Hozuki,Kusanagi,Mackinaw,Maimai,Merrimac,Octant,Riptide,Shion,Supron,Thrax,Turbo,Type66,Zeya,Count,Invalid",0],
+["gamedataVehicleType",2,0,"Bike,Car,Panzer,Count,Invalid",0],
+["gamedataVehicleUnlockType",2,0,"CourierMissions,Quest,StreetCred,Count,Invalid",0],
+["gamedataVendorType",2,0,"Armorsmith,Clothes,Clothing,Cyberware,Drinks,DropPoint,Food,Glamdoc,GrilledFood,Gunsmith,Junk,Kiosk,Market,Medical,PackedFood,RipperDoc,SkillTrainer,Tech,TechJunk,VendingMachine,Count,Invalid",0],
+["gamedataWeaponEvolution",2,0,"Blade,Blunt,None,Power,Smart,Tech,Throwable,Count,Invalid",0],
+["gamedataWeaponManufacturer",2,0,"Corporation,Street,Count,Invalid",0],
+["gamedataWidgetStyle",2,0,"Arasaka,DarkNet,Konopeki,Maelstrom,Militech,None,Zetatech,Count,Invalid",0],
+["gamedataWorkspotActionType",2,0,"DeviceInvestigation,FearHide,LookAround,Count,Invalid",0],
+["gamedataWorkspotCategory",2,0,"Any,Eating,Nervous,Sitting,Sleeping,Smoking,Count,Invalid",0],
+["gamedataWorkspotReactionType",2,0,"Anger,BumpLeftBack,BumpLeftFront,BumpRightBack,BumpRightFront,Curious,Fear,Count,Invalid",0],
+["gamedataWorldMapFilter",2,0,"ApartmentToPurchaseFilter,AutofixerFilter,CommonFilter,Courier,CustomFilter,DogtownGateFilter,DropPoint,ExplorationFilter,FastTravel,Gigs,GlamdocFilter,NoFilter,Outpost,PsychoFilter,Quest,RelicDeviceFilter,RipperdocFilter,ServicePoint,Story,TarotFilter,VehicleForSaleFilter,VendorFilter,Count,Invalid",0],
+["gamedeviceActionPropertyFlags",2,0,"None,IsUsedByQuest",0],
+["gamedeviceRequestType",2,0,"None,External,Remote,Direct,Internal",0],
+["gameeventsDeathDirection",2,0,"Undefined,Left,Backward,Right,Forward",0],
+["gameinfluenceCollisionTestOutcome",2,0,"NoCell,Empty,Full",0],
+["gameinfluenceEBoundingBoxType",2,0,"Colider,Custom",0],
+["gameinfluenceTestLineResult",2,0,"Fail,Success,Unknown",0],
+["gameinputActionType",2,0,"BUTTON_PRESSED,BUTTON_RELEASED,BUTTON_HOLD_PROGRESS,BUTTON_HOLD_COMPLETE,BUTTON_MULTITAP_BEGIN_LAST,BUTTON_MULTITAP_END_LAST,AXIS_CHANGE,RELATIVE_CHANGE,TOGGLE_PRESSED,TOGGLE_RELEASED,REPEAT,PATTERN_ACTIVATED,PATTERN_DEACTIVATED,PATTERN_HOLD_PROGRESS,PATTERN_HOLD_PASSED",0],
+["gameinteractionsBumpIntensity",2,0,"Invalid,Light,Medium,Heavy,Strafe",0],
+["gameinteractionsBumpLocation",2,0,"Invalid,Front,Back",0],
+["gameinteractionsBumpSide",2,0,"Invalid,Left,Right",0],
+["gameinteractionsBumpType",2,0,"Workspot,Crowd",0],
+["gameinteractionsChoiceLookAtType",2,0,"Root,Slot,Orb",0],
+["gameinteractionsChoiceType",2,0,"QuestImportant,AlreadyRead,Inactive,CheckSuccess,CheckFailed,InnerDialog,PossessedDialog,TimedDialog,Blueline,Pay,Selected,Illegal,Glowline",[1,1,2,4,8,16,32,64,128,256,512,1024,2048]],
+["gameinteractionsEBinaryOperator",2,0,"EBinaryOperator_and,EBinaryOperator_or",0],
+["gameinteractionsEGroupType",2,0,"EGT_default,EGT_noInput,EGT_hint",0],
+["gameinteractionsEInteractionEventType",2,0,"EIET_activate,EIET_deactivate",0],
+["gameinteractionsELookAtTarget",2,0,"Entity,Component",0],
+["gameinteractionsELookAtTest",2,0,"Targeting,Interaction",0],
+["gameinteractionsELootChoiceType",2,0,"Available,Unavailable,Invisible",0],
+["gameinteractionsELootVisualiserControlOperation",2,0,"Locked",1],
+["gameinteractionsEPredicateType",2,0,"EPredicateFunction_true,EPredicateFunction_distanceFromScreenCentre,EPredicateFunction_containedInShapes,EPredicateFunction_onScreenTest,EPredicateFunction_visibleTarget,EPredicateFunction_lookAt,EPredicateFunction_lookAtComponent,EPredicateFunction_logicalLookAt,EPredicateFunction_obstructedLookAt,EPredicateFunction_lineOfSight",[0,1,1,1,1,1,1,1,1,-4]],
+["gameinteractionsEUnaryOperator",2,0,"EUnaryOperator_empty,EUnaryOperator_not",0],
+["gameinteractionsReactionState",2,0,"Idle,Starting,InInteraction,Finishing,Canceling",0],
+["gameinteractionsvisEVisualizerActivityState",2,["EVisualizerActivityState"],"None,Visible,Available,Active",0],
+["gameinteractionsvisEVisualizerDefinitionFlags",1,["EVisualizerDefinitionFlags"],"None,Fading,HeadlineSelection,QuestImportant,CPO_Mode",[0,1,1,6,8]],
+["gameinteractionsvisEVisualizerRuntimeFlags",1,["EVisualizerRuntimeFlags"],"None,Locked,Failsafe,Dbg_Active",[0,1,1,2]],
+["gameinteractionsvisEVisualizerType",2,["EVisualizerType"],"Device,Dialog,Loot,Invalid",0],
+["gameinteractionsvisInteractionType",0,0,"LookAt,Proximity",0],
+["gamemappinsMappinTargetType",2,0,"World,Minimap,Map",0],
+["gamemappinsVerticalPositioning",2,0,"Above,Same,Below",0],
+["gameprojectileELaunchMode",2,0,"Default,FromLogic,FromVisuals",0],
+["gameprojectileOnCollisionAction",2,0,"None,Stop,Bounce,StopAndStick,StopAndStickPerpendicular,Pierce",0],
+["gameprojectileParabolicUnknownVariable",2,0,"TargetPoint,VelocityValue,Accel",0],
+["gamesmartGunTargetState",2,0,"Visible,Targetable,Locking,Unlocking,Locked",[1,1,2,4,8]],
+["gamestateMachineParameterAspect",2,0,"Temporary,Permanent,Conditional",0],
+["gametargetingSystemETargetFilterStatus",2,0,"Stop,Continue",0],
+["gametargetingSystemScriptFilter",2,["TargetComponentFilterType"],"Melee,Shooting,Scanning,QuickHack,ShootingLimbCyber,HeadTarget,LegTarget,MechanicalTarget",[1,1,2,4,8,16,32,64]],
+["gametargetingSystemSearchFilterMaskValue",2,["TSFMV"],"Obj_Player,Obj_Puppet,Obj_Sensor,Obj_Device,Obj_Other,Att_Friendly,Att_Hostile,Att_Neutral,Sp_AimAssistEnabled,Sp_Aggressive,St_Alive,St_Dead,St_NotDefeated,St_Defeated,St_Conscious,St_Unconscious,St_TurnedOn,St_AliveAndActive,St_TurnedOff,St_QuickHackable",[1,1,2,4,8,16,32,64,128,256,1536,2048,4096,8192,16384,32768,65536,43008,88064,262144]],
+["gameuiActivePhoneElement",2,0,"Call,IncomingCall,Contacts,SmsMessenger,Notifications,InVehicle,None",[1,1,2,4,8,16,32]],
+["gameuiAuthorisationNotificationType",2,0,"Unknown,GotKeycard,AccessGranted",0],
+["gameuiBaseMenuGameControllerPuppetGenderInfo",2,0,"Male,Female,ShouldBeDetermined",0],
+["gameuiBinkVideoStatus",2,0,"Idle,NotStarted,Initializing,Playing,Finished,OutOfFrustum,Stopped,Error",0],
+["gameuiCharacterCustomizationActionType",2,0,"Activate,Deactivate,EquipItem,UnequipItem,Refresh",0],
+["gameuiCharacterCustomizationEditTag",2,0,"NewGame,HairDresser,Ripperdoc",0],
+["gameuiCharacterCustomizationPart",2,0,"Head,Body,Arms",0],
+["gameuiCharacterCustomization_BrokenNoseStage",2,0,"CCBN_Disabled,CCBN_Stage1,CCBN_Stage2,CCBN_FinalScene",0],
+["gameuiChoiceIndicatorType",2,0,"Default,Speech,Call,Arrow,Hand,Loot,Quest,FastTravel,Solo,Netrunner,Techie",[0,1,1,1,1,1,1,1,2,1,2]],
+["gameuiChoiceListVisualizerType",2,0,"Interaction,Dialog",0],
+["gameuiCyberspaceElementType",2,0,"CyberspaceNPC,CyberspaceFakeObject",0],
+["gameuiDamageDigitsMode",2,0,"Off,Individual,Accumulated,Both",0],
+["gameuiDamageDigitsStickingMode",2,0,"None,Individual,Accumulated,Both",0],
+["gameuiDamageIndicatorMode",2,0,"Off,DamageOnly,On",0],
+["gameuiDriverCombatCrosshairReticleDataState",2,0,"Default,Dot",0],
+["gameuiEBraindanceLayer",2,0,"Visual,Audio,Thermal",0],
+["gameuiEClueDescriptorMode",2,0,"Invalid,Add,Finish",0],
+["gameuiEIconOrientation",2,0,"Upright,Entity",0],
+["gameuiETooltipPlacement",0,0,"LeftCenter,RightCenter,LeftTop,RightTop",0],
+["gameuiEWorldMapCameraMode",0,0,"TopDown,ZoomLevels,COUNT",0],
+["gameuiEWorldMapDistrictView",2,0,"None,Districts,SubDistricts",0],
+["gameuiGenericNotificationType",0,0,"Generic,QuestUpdate,Vendor,ZoneAlert,VehicleAlert,PreventionBounty,ProgressionView",[0,1,2,1,1,1,1]],
+["gameuiHackingMinigameState",2,["HackingMinigameState"],"Unknown,InProgress,Succeeded,Failed",0],
+["gameuiHitType",2,0,"Miss,Glance,Hit,CriticalHit,CriticalHit_x2,Special",0],
+["gameuiInputHintSortingPriority",2,0,"Top,Bottom,Invalid",[-2147483648,4294967294,1]],
+["gameuiMappinGroupState",2,0,"Ungrouped,Grouped,GroupedCollection,GroupedHidden",0],
+["gameuiOneTimeMessage",2,0,"XboxCompatibilityLimitation,EmporiumConsoleFeatures",0],
+["gameuiPatchIntro",2,0,"Patch1500_NextGen,Patch1600,Patch2000,Patch2000_EP1,Patch2100,Patch2200,Patch2300,Patch2400,Patch2500",0],
+["gameuiTutorialHiddenReason",2,0,"None,DefaultHiddenReason,InPhotomode",0],
+["gameuiarcadeArcadeColliderType",2,0,"Body,Up,Right,Bottom,Left",0],
+["gameuiarcadeArcadeMinigame",2,0,"RoachRace,Shooter,Tank",0],
+["gameuiarcadeArcadeParallaxPlaneControllerDisplacementAxis",2,0,"Horizontal,Vertical",0],
+["gameuiarcadeArcadeParallaxPlaneControllerLoopType",2,0,"None,Repeat",0],
+["gameuiarcadeRoachRaceObjectType",2,0,"BoostObject_Apple,BoostObject_Carrot,Obstacle",0],
+["gameuiarcadeShooterAIType",2,0,"MELEE,RANGESHOOTER,RANGEGRENADE,FLYINGDRONE,SPIDERDRONE,POWERUPDRONE,TRANSPORT,VIP,VIPPLAT,LANDMINE,BARREL,NINJA,MEATHEAD,BASILISK",[0,1,1,1,1,1,1,2,1,3,1,1,1,1]],
+["gameuiarcadeShooterLevelType",2,0,"HORIZONTAL,VERTICALUP,VERTICALDOWN",0],
+["gameuiarcadeShooterSpawnerCondition",2,0,"ScreenLeft,ScreenRight,ScreenTop,ScreenBottom,EventTrigger",0],
+["gameuiarcadeShooterTriggerType",2,0,"Delay,SpawnerFinish,SpawnerObjectsDeath",0],
+["gameuiarcadeTankEnemyMovementType",2,0,"x_axis,x_axisL,x_axisR,y_axis",0],
+["gameuiarcadeTankPickupType",2,0,"Patch_Kit,AEAMS,Mini_Tank,Pile_of_Eddies,Pile_of_Guns",0],
+["gameweaponReloadStatus",2,0,"Standard,Interrupted",0],
+["genLevelRandomizerDataSource",2,0,"Entries,Markers",0],
+["grsDeathmatchStatus",2,0,"Waiting,AdditionalWaiting,Starting,InGame,Ending,Sumup",0],
+["grsHeistStatus",2,0,"Waiting,Starting,Lobby,InGame,Ending,Victory,Failure",0],
+["gsmStateError",2,0,"StateError_OK,StateError_SettingsCorrupted,StateError_SettingsCorrupted_Save,StateError_ProfileCorrupted,StateError_ProfileCorrupted_Save,StateError_CannotInitializeContext,StateError_CantLoadGameDefinition,StateError_CantInitializeSession,StateError_CantLoadSave_CantLoadFile,StateError_CantLoadSave_CantCreateLoadStream,StateError_CantLoadSave_CensorshipLevelMismatch,StateError_CantLoadSave_RegionMismatch,StateError_CantLoadSave_CensorshipOptionalNudity,StateError_CantLoadSave_VersionMismatch,StateError_CantLoadSave_Corrupted,StateError_CantLoadSave_SessionDescInvalid,StateError_CantLoadSave_CantLoadCloudFile,StateError_CantLoadSave_AdditionalContentIDsMismatch",0],
+["inkBrushDrawType",0,0,"NoDraw,Solid,Wire",0],
+["inkBrushMirrorType",0,0,"NoMirror,Horizontal,Vertical,Both",0],
+["inkBrushTileType",0,0,"NoTile,Horizontal,Vertical,Both",0],
+["inkCacheMode",0,0,"Normal,Minimap,ExternalDynamicTexture",0],
+["inkCharacterEventType",0,0,"CharInput,MoveCaretForward,MoveCaretBackward,Delete,Backspace",0],
+["inkCompositionParamType",0,0,"FLOAT,VECTOR2",0],
+["inkDiscreteNavigationDirection",0,0,"Up,Right,Down,Left",0],
+["inkDisplayMode",2,0,"Invalid,Basic,BasicTranslatable,Bold,Header,Single",0],
+["inkEAnchor",0,0,"TopLeft,TopCenter,TopRight,CenterLeft,Centered,CenterRight,BottomLeft,BottomCenter,BottomRight,TopFillHorizontaly,CenterFillHorizontaly,BottomFillHorizontaly,LeftFillVerticaly,CenterFillVerticaly,RightFillVerticaly,Fill",0],
+["inkEBlurDimension",2,0,"Horizontal,Vertical",0],
+["inkEButtonState",2,0,"Normal,Hover,Press,Disabled",0],
+["inkEChildOrder",0,0,"Forward,Backward",0],
+["inkEDynamicStereoDepthGroup",0,0,"DSDG_Default,DSDG_Subtitles,DSDG_Crosshair,DSDG_Max",0],
+["inkEEndCapStyle",2,0,"BUTT,SQUARE,ROUND,JOINED",0],
+["inkEHorizontalAlign",0,0,"Fill,Left,Center,Right",0],
+["inkEJointStyle",2,0,"MITER,BEVEL,ROUND",0],
+["inkELayerLoadPriority",0,0,"Normal,High",0],
+["inkELayerType",0,0,"Watermarks,WaitingSign,SystemNotifications,Loading,GameNotifications,Menu,Video,HUD,Editor,World,Offscreen,Advertisements,StreetSigns,PhotoMode,Debug,MAX",0],
+["inkEOrientation",0,0,"Horizontal,Vertical",0],
+["inkEScrollDirection",2,0,"Vertical,Horizontal",0],
+["inkEShapeVariant",2,0,"Fill,Border,FillAndBorder",0],
+["inkESizeRule",0,0,"Fixed,Stretch",0],
+["inkESliderDirection",2,0,"Horizontal,Vertical",0],
+["inkETextDirection",2,0,"LeftToRight,RightToLeft,Mixed",0],
+["inkETextureResolution",0,0,"UltraHD_3840_2160,FullHD_1920_1080,HD_1280_720",0],
+["inkEToggleState",2,0,"Normal,Press,Hover,Disabled,Toggled,ToggledPress,ToggledHover",0],
+["inkEVerticalAlign",0,0,"Fill,Top,Center,Bottom",0],
+["inkEffectType",0,0,"ScanlineWipe,LinearWipe,RadialWipe,LightSweep,BoxBlur,Mask,Glitch,PointCloud,ColorFill,InnerGlow,ColorCorrection,Multisampling,Blackwall",0],
+["inkFinalConfigurationVisibility",2,0,"VisibleOnlyInFinal,HiddenOnlyInFinal",0],
+["inkFitToContentDirection",2,0,"None,Vertical,Horizontal",0],
+["inkFocusCause",0,0,"Mouse,Navigation,SetDirectly,Cleared,OtherWidgetLostFocus,WindowActivate",0],
+["inkGameScreenshotSortMode",2,0,"DateAscending,DateDescending,RatioAscending,RatioDescending,Favorite",0],
+["inkGradientMode",0,0,"Linear,Rectangular",0],
+["inkIconResult",2,0,"Success,UnknownIconTweak,AtlasResourceNotFound,PartNotFoundInAtlas",0],
+["inkInputHintHoldIndicationType",0,0,"FromInputConfig,Press,Hold",0],
+["inkInputHintKeyCombinationType",2,0,"Or,And",0],
+["inkLanguageId",2,0,"EN,PL,JP,DE,ES,MX,KR,IT,FR,RU,PR,ZH_CN,TW,CZ,HU,AR,TR,TH,HT,UA,DEBUG",[0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,1]],
+["inkLastTickVideoState",2,0,"NotDrawn,Drawn,Paused",0],
+["inkLayerDrawingPolicy",2,0,"InOrder,InParallel",0],
+["inkLifePath",0,0,"Corporate,Nomad,StreetKid,Invalid",0],
+["inkLineType",0,0,"RegularPatternSpacing,LoosePatternSpacing",0],
+["inkLoadingScreenType",2,0,"Unknown,SplashScreen,Initial,FastTravel",0],
+["inkMarketingConsentPopupType",2,0,"None,ThirdParty,Newsletter,Both,SignIn",0],
+["inkMaskDataSource",0,0,"TextureAtlas,DynamicTexture",0],
+["inkMenuMode",2,0,"Unknown,PauseMenu,HubMenu,CustomMenu",0],
+["inkMenuState",2,0,"Enabled,Disabled",0],
+["inkModActionReason",0,0,"NeedInstall,NeedSubscribe,NeedUpdate,NeedEnable,MAX",0],
+["inkModioChangeType",2,0,"Added,Removed,Updated",0],
+["inkModioFilterTags",2,0,"Appearance,Characters,Weapons,Vehicles,Animations,Gameplay,Graphics,Audio,Misc,MAX",0],
+["inkModioGallerySize",0,0,"Original,Thumb320,Thumb1280",0],
+["inkModioLanguage",2,0,"English,Bulgarian,French,German,Italian,Polish,Portuguese,Hungarian,Japanese,Korean,Russian,Spanish,SpanishLatinAmerican,Thai,ChineseSimplified,ChineseTraditional,Turkish,Ukrainian,Arabic",0],
+["inkModioLanguageTagsOptions",2,0,"AllLanguages,Arabic,Czech,German,English,Spanish,LatinAmericaSpanish,French,Hungarian,Italian,Japanese,Korean,Polish,BrazilianPortuguese,Russian,Thai,Turkish,Ukrainian,SimplifiedChinese,TraditionalChinese,MAX",0],
+["inkModioLogoSize",0,0,"Original,Thumb320,Thumb640,Thumb1280",0],
+["inkModioModProgressState",2,0,"Initializing,Downloading,Extracting,Compressing,Uploading,CleaningUp,MAX",0],
+["inkModioModSortingOptions",0,0,"Trending,Popular,HighestRated,RecentlyUpdated,RecentlyUploaded,MAX",0],
+["inkModioModState",2,0,"InstallationPending,Installed,UpdatePending,Downloading,Extracting,UninstallPending,Reconciling,MAX",0],
+["inkModioMoreOptions",0,0,"More,HideAuthor,HideMod,Report,MAX",0],
+["inkModioRating",0,0,"Negative,Neutral,Positive",-1],
+["inkModioReportType",0,0,"Generic,DMCA,NotWorking,RudeContent,IllegalContent,StolenContent,FalseInformation,Other",0],
+["inkModioSortDirection",2,0,"Ascending,Descending",0],
+["inkModioSortFieldType",2,0,"ID,DownloadsToday,SubscriberCount,Rating,DateMarkedLive,DateUpdated,DownloadsTotal,Alphabetical",0],
+["inkRumblePosition",0,["RumblePosition"],"Both,Left,Right",0],
+["inkRumbleStrength",0,["RumbleStrength"],"SuperLight,Light,Medium,Heavy",0],
+["inkRumbleType",0,["RumbleType"],"Fast,Pulse,Slow",0],
+["inkSaveStatus",0,0,"Invalid,Local,Upload,Cloud,InSync",0],
+["inkSaveTransferStatus",0,0,"ExportStarted,ExportSuccess,ExportFailed,ImportChecking,ImportStarted,ImportSuccess,ImportNoSave,ImportFailed,ImportNotEnoughSpace",0],
+["inkSaveType",0,0,"ManualSave,QuickSave,AutoSave,PointOfNoReturn,EndGameSave",0],
+["inkSelectionRule",0,0,"Single,Parent,Children,TypeBased,NameBased",0],
+["inkSelectorChangeDirection",2,0,"None,Prior,Next",0],
+["inkSpawnMode",2,0,"SingleAndMultiplayer,OnlySingleplayer,OnlyMultiplayer",0],
+["inkState",0,0,"InitEngine,PreGameMenu,InitialLoading,Game,InGameMenu,PauseMenu,FastTravelLoading,PhotoMode,MiniGameMenu,EndGameLoading,EditorMode",[0,3,1,1,1,1,1,1,1,1,1]],
+["inkStyleOverrideType",0,0,"Invalid,BigFont,FluffReduction",0],
+["inkTelemetryDataRemovalResult",2,0,"Succeed,Failed",0],
+["inkTextReplaceAnimationControllerWidgetTextUsage",0,0,"BaseText,TargetText,NoUsage",0],
+["inkTextWrappingPolicy",2,0,"SingleLine,MultiLine,MultilineNoWrap",0],
+["inkTextureType",0,0,"StaticTexture,DynamicTexture,InvalidTexture",0],
+["inkVideoInstanceDoneReason",2,0,"Failed,Stopped,Finished",0],
+["inkVideoOptimizationState",2,0,"None,TooManyBinks,FullscreenBinkVisible",0],
+["inkWidgetResourceVersion",0,0,"Default,BrushToAtlas",0],
+["inkanimEventType",0,0,"OnLoaded,OnStart,OnFinish,OnPause,OnResume,OnStartLoop,OnEndLoop",0],
+["inkanimInterpolationDirection",0,0,"To,From,FromTo",0],
+["inkanimInterpolationMode",0,0,"EasyIn,EasyOut,EasyInOut,EasyOutIn",0],
+["inkanimInterpolationType",0,0,"Linear,Quadratic,Qubic,Quartic,Quintic,Sinusoidal,Exponential,Elastic,Circular,Back",0],
+["inkanimLoopType",0,0,"None,Cycle,PingPong",0],
+["inkanimPropertyType",0,0,"Size,Color,Margin,Padding,Transparency,Rotation",0],
+["inputEInputDevice",2,0,"INVALID,KBD_MOUSE,ORBIS,DURANGO,STEAM,XINPUT_PAD,STADIA,NINTENDO_SWITCH,SCARLETT_GAMEPAD,PROSPERO,NINTENDO_TOUCH,EID_COUNT",0],
+["inputEInputScheme",0,["InputScheme"],"LEGACY,AGILE,ALTERNATIVE,SWITCH_LEGACY",0],
+["inputESimplifiedInputDevice",0,["InputDevice"],"KBM,PAD,TOUCH",0],
+["locHolocallActorMode",0,0,"Default,ActorUsesHolocall,ActorDoesntUseHolocall",0],
+["locVoiceTagGender",2,0,"Undefined,Male,Female",0],
+["locVoiceoverContext",0,0,"Vo_Context_Quest,Vo_Context_Community,Vo_Context_Combat,Vo_Context_Minor_Activity,Default_Vo_Context",[0,1,1,1,2]],
+["locVoiceoverExpression",0,0,"Vo_Expression_Spoken,Vo_Expression_Phone,Vo_Expression_InnerDialog,Vo_Expression_Loudspeaker_Room,Vo_Expression_Loudspeaker_Street,Vo_Expression_Loudspeaker_City,Vo_Expression_Radio,Vo_Expression_GlobalTV,Vo_Experession_Cb_Radio,Vo_Expression_Cyberspace,Vo_Expression_Possessed,Vo_Expression_Helmet",0],
+["minimapuiELayerType",2,0,"Floor,Cover,WallInterior,WallExterior,Door,Stairs,Road,RoadNoAutodrive,Count",0],
+["moveCirclingDirection",2,0,"None,Left,Right",0],
+["moveExplorationType",2,0,"None,Ladder,Jump,Climb,Vault,ChargedJump,ThrusterJump",0],
+["moveLineOfSight",2,0,"None,Keep,Avoid",0],
+["moveLineOfSightPointPreference",2,0,"None,ClosestToOwner,ClosestToTarget,FurthestFromTarget",0],
+["moveLocomotionAction",2,0,"Undefined,Exploration,Idle,IdleTurn,Reposition,Start,Move,Stop",0],
+["moveMovementOrientationType",2,0,"NotSet,Forward,Backward,Left,Right",0],
+["moveMovementType",2,0,"Walk,Run,Sprint,Strafe,Stand",0],
+["moveSecureFootingFailureReason",2,0,"Invalid,Filter,SimulationType,Ground",0],
+["moveSecureFootingFailureType",2,0,"Invalid,Edge,Slope",0],
+["navLocomotionPathSegmentTypes",0,0,"Invalid,Spline,OffMeshLink",0],
+["navNavAreaID",0,0,"Unwalkable,Terrain,Crouchable,Regular,Road,Pavement,Door,Ladder,Jump,Elevator,Stairs,Drones,Exploration,CrowdWalkable",[0,1,1,1,1,1,5,1,1,2,1,1,1,-12]],
+["navNaviPositionType",2,0,"None,Normal,Projected",0],
+["navPathQueryDebugStatus",2,0,"InvalidQuery,Active,WaitingForStreaming,Completed,NoPathPossible",0],
+["physicsFilterDataSource",0,0,"Parent,Collider,Body,Component",[0,1,0,-1]],
+["physicsFractureFieldEffect",0,0,"FE_Fracture,FE_Erase",0],
+["physicsFractureFieldValueType",0,0,"FFVT_Impulse,FFVT_Velocity",0],
+["physicsMaterialFriction",2,0,"Enabled,DisabledStrong,Disabled",0],
+["physicsMaterialTagAIVisibility",0,0,"None,SemiTransparent,Transparent",0],
+["physicsMaterialTagProjectilePenetration",0,0,"TechOnly,Any,Medium,Heavy,Never",0],
+["physicsMaterialTagProjectileRicochet",0,0,"Default,Always",0],
+["physicsMaterialTagType",0,0,"AIVisibility,PlayerVisibility,ProjectilePenetration,ProjectileRicochet,VehicleTraction",0],
+["physicsMaterialTagVehicleTraction",0,0,"Default,Gravel",0],
+["physicsMaterialTagVisibility",0,0,"None,SemiTransparent,Transparent,Ignore",0],
+["physicsPhysicalSystemOwner",0,0,"Unknown,BakedDestructionNode,ClothMeshNode,CollisionAreaNode,DecorationMeshNode,DynamicMeshNode,InstancedDestructibleNode,PhysicalDestructionNode,PhysicalTriggerNode,StaticMeshNode,TerrainCollisionNode,WaterPatchNode,WorldCollisionNode,BakedDestructionComponent,ClothComponent,ColliderComponent,PhysicalDestructionComponent,PhysicalMeshComponent,PhysicalSkinnedMeshComponent,PhysicalTriggerComponent,SimpleColliderComponent,SkinnedClothComponent,StateMachineComponent,VehicleChassisComponent,PhysicalParticleSystem,PhotoModeSystem,RagdollBinder,FoliageDestruction,EntityProxy",0],
+["physicsPhysicsJointAxis",0,0,"AxisX,AxisY,AxisZ,Twist,Swing1,Swing2",0],
+["physicsPhysicsJointDriveType",0,0,"AxisX,AxisY,AxisZ,Swing,Twist,SLERP",0],
+["physicsPhysicsJointMotion",0,0,"Locked,Limited,Free",0],
+["physicsProxyType",0,0,"Invalid,PhysicalSystem,CharacterController,Destruction,ParticleSystem,Trigger,Cloth,WorldCollision,Terrain,SimpleCollider,AggregateSystem,CharacterObstacle,Ragdoll,FoliageDestruction",0],
+["physicsQueryUseCase",1,0,"Default,ActionAnimation,AI,AnimationComponent,Audio,AudioHedgehog,Components,Debug,Gameplay,GeomDescription,LineOfSightTests,MoveZAlignment,Navigation,Nodes,PuppetBlackboardUpdater,Ragdoll,Scripts,TargetingSystem,VehicleAI,VehicleAIColliders,Vehicles,VehicleChassis,VehiclesCrowd,VehicleWheel,VehicleStreamingHack,VehicleWater,VisibilityResolver,WorldUI,GameEffects,GameProjectiles",0],
+["physicsRagdollShapeType",0,0,"CAPSULE,BOX,SPHERE",0],
+["physicsShapeType",0,0,"Box,Sphere,Capsule,ConvexMesh,TriangleMesh,Invalid",[0,1,1,1,1,2]],
+["physicsSimulationType",0,0,"Static,Dynamic,Kinematic,Invalid",0],
+["physicsStateValue",2,0,"Position,Rotation,Transform,LinearVelocity,AngularVelocity,LinearSpeed,TouchesGround,TouchesWalls,ImpulseAccumulator,IsSleeping,Mass,Volume,IsSimulated,IsKinematic,TimeDeltaOverride,Radius,SimulationFilter",[1,1,1,1,1,1,4,1,1,1,3,2,2,1,6,3,2]],
+["physicsStaticCollisionShapeCategory",2,0,"Interior,Exterior,Architecture,Decoration,Other",0],
+["populationSpawnerObjectCtrlAction",0,0,"Undefined,Activate,Deactivate,Reactivate,ResetKillCount,Despawn,Respawn,Spawn",[0,1,1,1,1,-2,1,-2]],
+["questAttachmentOffsetMode",0,0,"UseRealOffset,UseCustomOffset",0],
+["questAudioEventPrefetchMode",0,0,"AddEventPrefetch,RemoveEventPrefetch",0],
+["questAvailableVehicleType",2,0,"AnyCar,AnyMotorcycle,AnyVehicle,SpecificVehicle",0],
+["questBehindInteractionEventType",0,0,"Undefined,StartedBeingBehind,StoppedBeingBehind,IsBehind,IsNotBehind",0],
+["questBlockAction",2,0,"Block,Unblock,UnblockAll",0],
+["questBriefingPlayerType",2,0,"Fullscreen,Hud,World",0],
+["questBriefingSequencePlayerFunction",2,0,"StartSequence,ChangeSequence,FinishSequence",0],
+["questBriefingType",2,0,"Fullscreen,Hud,World",0],
+["questCameraParallaxSpace",2,0,"Trajectory,Camera,Chest",0],
+["questCameraPlanesPreset",0,0,"Undefined,VeryNear,Near,Normal,None",0],
+["questCharacterHitEventType",2,0,"Bullet,Explosion,Melee,Other",0],
+["questChoiceSection_ConditionTypeMode",0,0,"Highlight,Selection",0],
+["questCombatNodeFunctions",2,0,"CombatTarget,ShootAt,LookAtTarget,ThrowGrenade,UseCover,SwitchWeapon,PrimaryWeapon,SecondaryWeapon,RestrictMovementToArea",0],
+["questCompanionPositions",2,0,"Behind,InFront",0],
+["questControlCrowdAction",0,0,"Disable,Enable",0],
+["questCustomStyle",2,0,"PlacidePhone,VideoCallInterupt",0],
+["questDistanceType",2,0,"Nearest,Furthest",0],
+["questDrillingState",2,0,"Undefined,Started,Finished",0],
+["questEAddRemoveItemType",2,0,"AddItem,RemoveByItemID,RemoveByTag,RemoveAll",0],
+["questEComparisonTypeEquality",2,0,"Equal,NotEqual",0],
+["questEDebugViewMode",2,0,"NONE,CLAY,PURE_GRAY,PURE_WHITE,SHADOWS,BASE_COLOR,NORMALS,ROUGHNESS,METALNESS,EMISSIVE,MATERIAL_ID,WIREFRAME,OVERDRAW",0],
+["questESwitchBehaviourType",2,0,"First_Fulfilled,All_Fulfilled",0],
+["questETimeDilationOverride",2,0,"None,Ignore,Inherit",0],
+["questETimeShiftType",2,0,"ShiftByTime,ShiftToHour",0],
+["questEUIMenuState",2,0,"Open,Closed",0],
+["questEUseWeapon_MissileOffsetsSource",2,0,"None,Predefined_Narrow,Predefined_Wide,TweakDB,List",0],
+["questElevator_ManageNPCAttachment_NodeTypeParamsAction",2,0,"Attach,Detach",0],
+["questExitType",0,0,"Terminating,NonTerminating",0],
+["questGameplayRestrictionAction",2,0,"AddRestriction,RemoveRestriction,RemoveAllRestrictions",0],
+["questImpulseMagnitude",2,0,"Any,Low,Medium,High",0],
+["questInjectLootOperationType",2,0,"Inject,Remove,RemoveAll",0],
+["questInputDevice",2,0,"Undefined,KeyboardMouse,XBoxGamepad,PS4Gamepad,StadiaGamepad,NintendoGamepad",0],
+["questInputScheme",2,0,"Legacy,Agile,Alternative",0],
+["questJournalAlignmentEventType",2,0,"Left,Center,Right",0],
+["questJournalQuestEntry_NodeTypeNodeVersion",0,0,"Initial,OptionalProperty",0],
+["questJournalSizeEventType",2,0,"Maximize,Minimize",0],
+["questLanguageMode",2,0,"Undefined,VoLang,SubsLang,TextLang",0],
+["questLocationAction",2,0,"Entered,Exited",0],
+["questLogicalOperation",0,0,"AND,OR,XOR,NAND,NOR,NXOR",0],
+["questLookAtAction",2,0,"Nothing,Reset,Set",0],
+["questLookAtDrivenTurnsMode",2,0,"Start,Pause,Resume,Stop,ForceStop",0],
+["questLootTokenState",2,0,"Enabled,Disabled,Sealed,Unsealed",0],
+["questMountConditionType",0,0,"OnMount,OnUnmount",0],
+["questMountVehicleOrigin",2,0,"Any,NotStolen,Stolen",0],
+["questMountVehicleType",2,0,"Any,Car,Motorcycle",0],
+["questMoveOnSplineType",2,0,"Simple,Anim,WithCompanion",0],
+["questMoveType",2,0,"MoveOnSpline,MoveTo,RotateTo,Patrol,Follow,JoinCrowd",0],
+["questMultiplayerAIDirectorFunction",2,0,"SetStatus,SetCurrentPath,OverrideScheduleEntry,SetCurrentShedule",0],
+["questMultiplayerAIDirectorStatus",2,0,"Enabled,Disabled",0],
+["questMultiplayerHeistState",2,0,"Invalid,Failure,Victory",0],
+["questNodeType",2,0,"Equip,Unequip",0],
+["questObjectInspectEventType",2,0,"Undefined,Started,Finished",0],
+["questObjectInteractionEventType",0,0,"Undefined,Entered,Exited,Executed",0],
+["questObjectScanEventType",0,0,"Undefined,Started,Finished",0],
+["questPhaseNodeType",0,0,"Quest,OpenWorld,Combat,Audio",0],
+["questPhoneCallMode",2,0,"Undefined,Audio,Video",0],
+["questPhoneCallPhase",2,0,"Undefined,IncomingCall,StartCall,EndCall",0],
+["questPhoneCallVisuals",2,0,"Default,Somi",0],
+["questPhoneStatus",2,0,"Available,NotAvailable,Busy,Minimized",0],
+["questPhoneTalkingState",2,0,"Ended,Initializing,Talking,Rejected",0],
+["questPlatform",2,0,"PC,Console,LastGenConsole,CurrGenConsole,NintendoSwitch2,XBoxSeriesS,SteamDeck",0],
+["questProximityProgressBarAction",2,["ProximityProgressBarAction"],"Activated,Inactivated,Completed,WentOutOfRange",0],
+["questProximityProgressBarOrientation",2,["ProximityProgressBarOrientation"],"Undefined,InRange,OutOfRange",0],
+["questProximityProgressBarState",2,["ProximityProgressBarState"],"None,Active,Inactive,Complete",0],
+["questQuestContentType",0,0,"EP1_MainQuest,EP1_SideQuest,EP1_Minor,Fixer,MainQuest,SideQuest_MainPath,SideQuest_Romance,SideQuest_Standalone,MinorQuestAndSts",0],
+["questQuickItemsSet",2,0,"Q001_Kereznikov_Heal_Phone,Q003_All",0],
+["questRandomizerMode",0,0,"Random,IgnoreLastUsed,IgnoreAllUsed",0],
+["questScanningState",2,0,"NotScanned,Scanned",0],
+["questSceneConditionType",0,0,"Undefined,IsInside,IsOutside,Entered,Exited",0],
+["questSetDestructionStateAction",2,0,"Undefined,Trigger",0],
+["questSocketType",0,0,"Undefined,Input,Output,CutSource,CutDestination",0],
+["questSpawnDirectionPreference",2,0,"Behind,InFront",0],
+["questSpawnedVehicleType",2,0,"EntityReferenced,AnyCar,AnyMotorcycle,SpecificVehicle",0],
+["questStorage",2,0,"Slow,Fast",0],
+["questSwitchWeaponModes",2,0,"PrimaryWeapon,SecondaryWeapon",0],
+["questTimeSkipMode",0,0,"PreSkip,PostSkip",0],
+["questTriggerConditionType",0,0,"Undefined,Entered,Exited,IsInside,IsOutside,AllInsideMP,AllOutsideMP",0],
+["questTutorialScreenMode",0,0,"Undefined,Fullscreen,Popup",0],
+["questUIGameContextRequestType",2,0,"Push,Pop,Reset",0],
+["questUseWorkspotNodeFunctions",2,0,"UseWorkspot,JumpWorkspot,StopWorkspot,IdleOnlyMode",0],
+["questUseWorkspotTier",2,0,"Tier3,Tier4",0],
+["questVehicleCameraPerspective",0,0,"TPP,FPP",0],
+["questVehicleCameraType",0,0,"Undefined,PuppetFPP,TPP,DriverFPP,FPP",[0,1,1,1,-2]],
+["questVehicleCommandType",0,0,"Move_On_Spline,Follow,Move_To,Racing,Join_Traffic,Panic,Chase",0],
+["questVehicleWeaponQuestID",0,0,"Primary,Secondary,Tertiary,Quaternary,Quinary,Senary,Septenary,Octonary,All",0],
+["questVisionModeType",2,0,"Undefined,FocusMode,EnhancedMode",0],
+["questWeaponUsageType",2,0,"Shoot,StopShooting,Reload,StartAttack,StopAttack",0],
+["redGameServicesPlatform",0,0,"Orbis,Durango,Steam,GOG,Epic,Stadia,Prospero,Scarlett,Emporium,AppStore,BattleNet,WinGDK,Null",0],
+["redTaskTextMessageType",2,0,"Info,Error",0],
+["rendCaptureContextType",2,0,"SceneGamedef,AnimViewer",0],
+["rendContactShadowReciever",0,0,"CSR_None,CSR_CharacterOnly,CSR_All",[0,2,1]],
+["rendEParticleSortingMode",2,0,"PSM_None,PSM_Billboard,PSM_Regular",0],
+["rendEPathTracingLightUsage",0,0,"PTLU_Everywhere,PTLU_OnlyInPathTracing,PTLU_ExcludeFromPathTracing",0],
+["rendEStreamingObserverMode",0,0,"Point,Box",0],
+["rendGIGroup",0,0,"GI_Group0,GI_Group1",0],
+["rendGIVolume",0,0,"GI_Exterior,GI_Interior1,GI_Interior2,GI_Interior3,GI_Interior4",0],
+["rendLightAttenuation",0,0,"LA_InverseSquare,LA_Linear",0],
+["rendLightGroup",0,0,"LG_Group0,LG_Group1,LG_Group2,LG_Group3,LG_Group4,LG_Group5,LG_Group6,LG_Group7",0],
+["rendPostFx_ScanningState",0,0,"Off,Scanning,Cancelled,Complete",[0,2,1,1]],
+["rendRayTracedShadowsPlatform",0,0,"RLSP_All,RLSP_PC,RLSP_Consoles",0],
+["rendResolutionMultiplier",2,0,"X1,X2,X4",[1,1,2]],
+["rendScreenshotMode",2,0,"NONE,NORMAL,NORMAL_MULTISAMPLE,LAYERED,HIGH_RESOLUTION,HIGH_RESOLUTION_LAYERED",[0,1,1,2,1,1]],
+["rendWindShapeAnchorPointDepth",2,0,"AP_CENTER,AP_FRONT,AP_BACK",0],
+["rendWindShapeAnchorPointHorz",2,0,"AP_CENTER,AP_RIGHT,AP_LEFT",0],
+["rendWindShapeAnchorPointVert",2,0,"AP_CENTER,AP_TOP,AP_BOTTOM",0],
+["renddimEPreset",2,0,"_228x128,_456x256,_480x270,_640x480,_960x540,_1280x720,_1600x900,Console_Base,_2560x1080,Console_Pro_Prospero_Lockhart,_3440x1440,_3840x1600,Console_Anaconda,_688x388,_776x436",[0,1,1,1,1,1,1,1,1,1,2,1,1,1,1]],
+["renderDevEnvProbeView",2,0,"RADIANCE,ALBEDO,NORMAL,ROUGHNESS,METALNESS,EMISSIVE,SKY_MASK",0],
+["renderDevGIProbeView",2,0,"RADIANCE,SKY_VISIBILITY,ENV_ID,FLAG_0,FLAG_1,FLAG_2,CURRENT_ID",0],
+["renderDevSurfelView",2,0,"ALBEDO,NORMAL,SHADOWS,CLOSEST_PROBE,EMISSIVE,LIGHTING,BOUNCE,INSIDE,SHADOW",0],
+["renderDevTXAADebugMode",2,0,"TXAA_NoDebug,TXAA_ShowHistoryBlendFactor",0],
+["scnAdditionalSpeakerRole",2,0,"Full,OnlyLipsync",0],
+["scnAdditionalSpeakerType",2,0,"Normal,Holocall",0],
+["scnAnimNameType",2,0,"direct,reference,container,dynamic",0],
+["scnAnimationCategory",2,0,"Body,Facial,Cyberware",0],
+["scnAudioFastForwardSupport",0,0,"MuteDuringFastForward,DontMuteDuringFastForward",1],
+["scnAudioPlaybackDirectionSupportFlag",0,0,"Forward,Backward",1],
+["scnBraindanceLayer",0,0,"Visual,Audio,Thermal",0],
+["scnBraindancePerspective",0,0,"FirstPerson,ThirdPerson",0],
+["scnBraindanceSpeed",0,0,"Any,Slow,Normal,Fast,VeryFast",0],
+["scnChoiceNodeNsChoiceNodeFlags",1,0,"IsFocusClue,IsValidInteractionFailsafeDisabled",1],
+["scnChoiceNodeNsMappinLocation",0,0,"None,Interaction,Nameplate,ObjectDefault",[0,1,1,2]],
+["scnChoiceNodeNsOperationMode",0,0,"attachToActor,attachToProp,attachToGameObject,attachToScreen,attachToWorld",0],
+["scnChoiceNodeNsSizePreset",0,0,"small_,normal,big,Dialogue,Interaction,Dialogue360",0],
+["scnChoiceNodeNsTimedAction",0,0,"appear,disappear,disappearFading",0],
+["scnChoiceNodeNsVisualizerStyle",0,0,"onScreen,inWorld",0],
+["scnContextualActorName",2,0,"Player,VoicesetHolder,Voice,SpecificVoicetagHolder,ContextActorName",0],
+["scnDialogLineLanguage",2,0,"Origin,Creole,Japanese,Arabic,Russian,Chinese,Brasilian,English,Korean,Swahili,French,Polish",[0,1,1,2,1,1,1,1,1,1,1,1]],
+["scnDialogLineType",2,0,"None,Regular,Holocall,SceneComment,OverHead,Radio,GlobalTV,Invisible,OverHeadAlwaysVisible,OwnerlessRegular,AlwaysCinematicNoSpeaker,GlobalTVAlwaysVisible,Narrator",[0,1,1,1,1,1,1,1,2,1,1,1,1]],
+["scnDialogLineVisualStyle",0,0,"regular,overHead,radio,globalTV,invisible,innerDialog,overHeadAlwaysVisible,alwaysCinematicNoSpeaker,globalTVAlwaysVisible,narrator",0],
+["scnDistractedConditionTarget",0,0,"Anyone,Speaker,SpeakerOrAddressee",0],
+["scnEasingType",0,0,"Linear,SinusoidalEaseInOut,QuadraticEaseIn,QuadraticEaseOut,CubicEaseInOut,CubicEaseIn,CubicEaseOut",0],
+["scnEndNodeNsType",0,0,"Terminating,NonTerminating",0],
+["scnEntityAcquisitionPlan",2,0,"findInContext,findInWorld,spawnDespawn,findInEntity,spawnSet,community,spawner,findInNode,findNetworkPlayer",1],
+["scnEventType",2,0,"",0],
+["scnFastForwardMode",2,0,"Default,GameplayReview",0],
+["scnFastForwardStrategy",2,0,"automatic,allow_fully,block_on_start,block_on_end,block_on_start_and_end,block_fully,block_on_end_if_activator_matched",0],
+["scnInterruptCapability",2,0,"None,Interruptable,NotInterruptable",0],
+["scnInterruptReturnLinesBehavior",0,0,"Default,Vehicle,Holocall",0],
+["scnInterruptionPhase",0,0,"WaitForInterruption,WaitForInterrupted,Interrupted,ClearTier,FadeOutLines,InterruptionVoiceset,WaitForReturn,InstallTalkInteraction,WaitForTalkInteraction,ReturnVoiceset,ReturnAnswerVoiceset,ShowLines,SyncTime,RestoreTier,Returned,FadeOutLookAt,FadeInLookAt,InterruptSignal,PostInterruptSignalTimeDelay,ReturnSignal,PostReturnSignalTimeDelay,ProcessTalkInteraction,ClearCommands",0],
+["scnLookAtTargetType",2,0,"Actor,Prop",0],
+["scnMarkerType",2,0,"Local,Global,Entity",0],
+["scnOffsetMode",0,0,"useRealOffset,useCustomOffset",0],
+["scnPlayDirection",2,0,"Forward,Backward",0],
+["scnPlaySpeed",2,0,"Pause,Slow,Normal,Fast,VeryFast",0],
+["scnPropOwnershipTransferOptionsType",2,0,"TransferToWorkspotSystem_Automatic,TransferToWorkspotSystem_Custom,DisposeAfterScene",0],
+["scnPuppetVehicleState",0,0,"IdleMounted,IdleStand,CombatWindowed,CombatSeated,Turret,GunnerSlot",0],
+["scnRandomizerMode",0,0,"Random,IgnoreLastUsed,IgnoreAllUsed",0],
+["scnReminderConditionProcessStep",2,0,"ReminderA,ReminderB,ReminderC,Looping",0],
+["scnRidActorPlacement",2,0,"SceneOrigin,Actual,Player",0],
+["scnRootMotionAnimPlacementMode",2,0,"Blend,TeleportToStart,PlayAtActorPosition",0],
+["scnSceneCategoryTag",0,0,"voiceset,mainQuests,sideQuests,minorQuests,otherQuests,dialoguesQuests,streetOpenWorld,vendorsOpenWorld,dancefloorsOpenWorld,cityOpenWorld,chatsOpenWorld,otherOpenWorld,holocalls,other",0],
+["scnSceneVersionCheck",0,0,"OlderOrEqual,Equal",0],
+["scnSectionInternalsActorBehaviorMode",2,0,"OnlyIfAlive,EvenIfDead",0],
+["scnWorldMarkerType",0,0,"Tag,NodeRef",0],
+["scnblocLocaleId",0,0,"db_db,pl_pl,en_us",0],
+["scndevEventType",2,0,"DebugMessage,NodeFailed,NodeProgressSet",0],
+["scneventsRidCameraPlacement",2,0,"SceneOrigin,Actual,Player",0],
+["scneventsUIAnimActionType",2,0,"Play,Update,Resume,Pause,Stop",0],
+["scneventsVFXActionType",2,0,"Play,Break,Kill",0],
+["scnfppBlendOverride",2,0,"Centering,CopyPitch_CenteringYaw,CopyPitch_CopyYaw,Custom_PitchYaw",0],
+["scnfppParallaxSpace",2,0,"Default,Camera,Trajectory,Chest",0],
+["scnlocLocaleId",0,0,"db_db,pl_pl,en_us",0],
+["scnscreenplayItemType",0,0,"invalid,dialogLine,choiceOption,standaloneComment",0],
+["senseAdditionalTraceType",2,["AdditionalTraceType"],"Knee,Hip,Chest",0],
+["senseEShapeType",2,0,"INVALID,BOX,SPHERE,CONE,ANGLE_RANGE",-1],
+["senseTracingFreq",2,0,"Never,Lowest,Low,Medium,High,Highest",0],
+["servicesCloudSavesQueryStatus",0,["CloudSavesQueryStatus"],"NotFetched,FetchedSuccessfully,CloudSavesDisabled,NotLoggedIn,FetchFailed",0],
+["shadowsShadowCastingMode",0,0,"Default,Always,Never",0],
+["sharedCommandResult",2,0,"Success,NeedOptions,Fail,Abort",0],
+["sharedMenuItemType",0,0,"Action,Checked,Group,Separator",0],
+["tempshitMapPinOperation",0,0,"Undefined,Add,Remove",0],
+["textHorizontalAlignment",0,0,"Left,Center,Right",0],
+["textJustificationType",0,0,"Left,Center,Right",0],
+["textLetterCase",0,0,"OriginalCase,UpperCase,LowerCase",0],
+["textOverflowPolicy",0,0,"None,DotsEnd,DotsEndLastLine,AutoScroll,PingPongScroll,AdjustToSize",0],
+["textTextDirection",0,0,"LeftToRight,RightToLeft,Mixed",0],
+["textTextFlowDirection",0,0,"Auto,LeftToRight,RightToLeft",0],
+["textTextShapingMethod",0,0,"Auto,KerningOnly,FullShaping",0],
+["textVerticalAlignment",0,0,"Top,Center,Bottom",0],
+["textWrappingPolicy",0,0,"Default,PerCharacter",0],
+["toolsMessageSeverity",2,0,"Success,Info,Warning,Error",0],
+["toolsMessageTokenType",2,0,"Text,Location,Tag",0],
+["toolsMessageVerbosity",2,0,"Normal,Verbose",0],
+["vehicleAIPathTrafficDeletionMode",2,0,"INSTANT,OUT_OF_VIEW,DEFERRED",0],
+["vehicleAudioEventAction",2,0,"OnPlayerDriving,OnPlayerPassenger,OnPlayerEnterCombat,OnPlayerExitCombat,OnPlayerExitVehicle,OnPlayerVehicleSummoned",0],
+["vehicleBikeCurve",2,0,"SpeedToTilt,InputToTilt,SpeedToTiltSpeed",0],
+["vehicleCameraPerspective",0,0,"FPP,TPPClose,TPPMedium,TPPFar,DriverCombatClose,DriverCombatMedium,DriverCombatFar",0],
+["vehicleCameraType",2,0,"FPP,TPP",0],
+["vehicleCoolExitImpulseLevel",2,0,"NoExit,NoImpulse,LowImpulse,MaxImpulse",0],
+["vehicleDisabledReason",2,0,"FrontTire,RearTire,Other",0],
+["vehicleELightMode",2,0,"Off,On,HighBeams",0],
+["vehicleELightType",2,0,"Head,Brake,LeftBlinker,RightBlinker,Blinkers,Reverse,Interior,Default,Utility",[1,1,2,4,4,4,16,15,17]],
+["vehicleEQuestVehicleDoorState",2,["EQuestVehicleDoorState"],"ForceOpen,ForceClose,OpenAll,CloseAll,ForceLock,ForceUnlock,LockAll,EnableInteraction,DisableInteraction,DisableAllInteractions,ResetInteractions,ResetVehicle,OpenAllRegular,QuestLock,QuestLockAll,Count,Invalid",0],
+["vehicleEQuestVehicleWindowState",2,["EQuestVehicleWindowState"],"ForceOpen,ForceClose,OpenAll,CloseAll",0],
+["vehicleEState",2,0,"Default,On,Disabled,Destroyed",1],
+["vehicleESummonedVehicleType",2,0,"Any,Car,Motorcycle",0],
+["vehicleEVehicleDoor",2,["EVehicleDoor"],"seat_front_left,seat_front_right,seat_back_left,seat_back_right,trunk,hood,count,invalid",0],
+["vehicleEVehicleSpeedConditionType",2,0,"CT_EQUAL,CT_NOT_EQUAL,CT_GREATER,CT_GREATER_EQUAL,CT_LESS,CT_LESS_EQUAL,CT_ABS_GREATER,CT_ABS_GREATER_EQUAL,CT_ABS_LESS,CT_ABS_LESS_EQUAL",0],
+["vehicleEVehicleWindowState",2,["EVehicleWindowState"],"Closed,Open",0],
+["vehicleExitDirection",2,0,"NoDirection,Left,Right,Front,Back,Top",-1],
+["vehicleFormationType",0,0,"FORMATION_TRIANGLE,FORMATION_TURTLE,FORMATION_QUINCUNX",0],
+["vehicleGarageState",2,0,"NoVehiclesAvailable,SummonAvailable,SummonDisabled",0],
+["vehiclePlayerToAIInterpolationType",2,0,"PTAIT_INSTANT,PTAIT_LINEAR,PTAIT_EASE_IN_QUAD,PTAIT_EASE_IN_CUBIC,PTAIT_EASE_OUT_CUBIC,PTAIT_EASE_IN_OUT_CUBIC,PTAIT_EASE_IN_QUANTIC,PTAIT_EASE_IN_SIN,PTAIT_EASE_OUT_SIN,PTAIT_EASE_IN_OUT_SIN,PTAIT_LINEAR_NON_SMOOTHED,PTAIT_EASE_IN_QUAD_NON_SMOOTHED,PTAIT_EASE_IN_CUBIC_NON_SMOOTHED,PTAIT_EASE_OUT_CUBIC_NON_SMOOTHED,PTAIT_EASE_IN_OUT_CUBIC_NON_SMOOTHED,PTAIT_EASE_IN_QUANTIC_NON_SMOOTHED,PTAIT_EASE_IN_SIN_NON_SMOOTHED,PTAIT_EASE_OUT_SIN_NON_SMOOTHED,PTAIT_EASE_IN_OUT_SIN_NON_SMOOTHED",0],
+["vehiclePoliceStrategy",0,0,"None,DriveTowardsPlayer,DriveAwayFromPlayer,PatrolNearby,InterceptAtNextIntersection,GetToPlayerFromAnywhere,InitialSearch,SearchFromAnywhere,Count",0],
+["vehicleSummonFinishState",2,0,"Arrived",0],
+["vehicleSummonState",2,0,"Idle,EnRoute,AlreadySummoned,PathfindingFailed,Arrived",0],
+["vehicleTPPCameraDistance",2,0,"Close,Medium,Far,DriverCombatClose,DriverCombatMedium,DriverCombatFar",0],
+["vehicleTPPCameraHeight",2,0,"Low,High",0],
+["vehicleVehicleDoorInteractionState",2,["VehicleDoorInteractionState"],"Available,Locked,Disabled,QuestLocked,Reserved",0],
+["vehicleVehicleDoorState",2,["VehicleDoorState"],"Closed,Open,Detached",0],
+["vehicleVehicleNetrunnerQuickhackType",2,["VehicleNetrunnerQuickhackType"],"ForceBrakes,Explode,Accelerate,NONE",0],
+["vgEStyleAttributeType",2,0,"FillColor,StrokeColor,StrokeSize,StrokeMiterLimit,FontFamily,FontSize",0],
+["visWorldOccluderType",0,0,"Default,None,Detail,MinorInterior,MajorInterior,Exterior",0],
+["workLogicalOperation",0,0,"AND,OR",0],
+["workPropAttachMethod",2,0,"BonePosition,RelativePosition,Custom",0],
+["workWeaponType",2,0,"Any,Ranged,OneHandedRanged,AssaultRifle,Hammer,Handgun,HeavyMachineGun,Katana,Knife,LightMachineGun,LongBlade,Melee,OneHandedClub,PrecisionRifle,Revolver,Rifle,ShortBlade,Shotgun,ShotgunDual,SniperRifle,SubmachineGun,TwoHandedClub",[0,1,1,1,5,1,1,1,1,1,1,2,1,1,1,1,1,1,1,1,1,2]],
+["workWorkspotDebugMode",2,0,"VisualLogToogle,VisualLogOn,VisualLogOff,VisualStateToogle,VisualStateOn,VisualStateOff,RecorderOn,RecorderOff,PlaybackOn,PlaybackOff,Invalid,FunctionalTests",[2,2,4,8,16,32,64,128,256,512,3072,4096]],
+["workWorkspotLogic",2,0,"Allow,Deny",0],
+["worldCommunityRegistryItemAreaNodeType",0,0,"Regular,Streamable,Background,Count",0],
+["worldEClusteringModel",0,0,"HierarchicalGrid,AlwaysLoaded,Discard",0],
+["worldEditablePrefabType",0,0,"Regular,Decoration,Quest,Building,Road",0],
+["worldFindLaneFilter",2,0,"None,Road,PatrolRoute,Pavement",0],
+["worldNavigationRequestStatus",2,0,"OK,InvalidStartingPosition,InvalidEndPosition,OtherError",0],
+["worldNodeGroupType",0,0,"RegularGroup,PrefabVariant,DecorationCell,ProxyGroup",0],
+["worldNodeSocketType",0,0,"Bidirectional,Inward,Outward,Disabled",0],
+["worldObjectTag",2,0,"WallExterior,WallInterior,Discard,Ladder,None,Decoration,Floor,Cover,Stairs",[1164730711,67108864,436668397,15792136,17436162,167048694,788226,50791165,16516368]],
+["worldObjectTagExt",2,0,"Default,NonClimbable,None",[1634100548,17161738,50473984]],
+["worldOffMeshConnectionType",2,0,"Door,Ladder,Floor,Jump,Elevator,Drone,Exploration,Custom,Blockade",0],
+["worldPatrolSplinePointTypes",2,0,"Workspot,LookAt,ClearLookAt",0],
+["worldPrefabInteriorMapContribution",0,0,"Auto,Include,Discard",0],
+["worldPrefabMinimapContribution",0,0,"Auto,Include,Discard",0],
+["worldPrefabOwnership",0,0,"None,Quest,Audio,Environment,FX,LevelDesign,Lighting,OpenWorld,Cinematics",0],
+["worldPrefabProxyMeshOnly",0,0,"SettingFromResource,Enabled,Disabled",0],
+["worldPrefabStreamingImportance",0,0,"Auto,P1,P2,P3,P4,P5",0],
+["worldPrefabStreamingOcclusion",0,0,"Default,Exterior,Interior,OpenInterior",0],
+["worldPrefabType",0,0,"Regular,Area,Generated,Decoration,Quest,Road,Building,Terrain",0],
+["worldProxWindowsType",0,0,"SkipWindows,PropagateWindows,BakeLongDistantWindows,BakeWindowsToBuffer",0],
+["worldProxyBBoxSyncOptions",0,0,"Do_Nothing,Pull,Pull_And_Delete",0],
+["worldProxyCoreAxis",0,0,"X,Y,Z",0],
+["worldProxyGroupingNormals",0,0,"Around_Core_Axis,Around_All_Axes",0],
+["worldProxyMeshBuildType",0,0,"ProxyFromProxy,ProxyFromScratch,OnlyFromChildProxies",0],
+["worldProxyMeshDependencyMode",0,0,"Auto,Include,Discard",0],
+["worldProxyMeshOutputType",0,0,"RayScan,SurfaceReconstruction,LegacyFromVoxels,FromCustomMesh,FromBoxes,FromCollision,FromConvexHull,BoundsCombine,BlobCrowd,ReduceTarps,KeepCurrent",[0,1,1,1,1,1,1,1,1,1,118]],
+["worldProxyMeshTexRes",0,0,"RES_64,RES_128,RES_256,RES_512,RES_1024",0],
+["worldProxyMeshUVType",0,0,"UvUseExisting,UvGenerateNew",0],
+["worldProxyNormalAngleStepSize",0,0,"STEP_90,STEP_45,STEP_15,STEP_5",0],
+["worldProxySyncNormalSource",0,0,"From_Groups,From_Face_Average",0],
+["worldQuestPrefabLoadingMode",0,0,"Disable,ForceLoad",0],
+["worldQuestPreventionNotifierActivation",0,0,"OnFootOnly,InVehicleOnly,Always",0],
+["worldQuestPreventionNotifierType",0,0,"Deescalation,Clear",0],
+["worldQuestType",0,0,"MainQuest,SideQuest,StreetStory,MinorActivities,MiniWorldStories,CyberJunkie,Courier,CourierQuestGiver,StuntChallenges,StuntChallengesQuestGiver,AirDrop,BlackMarket,Food,TechStore,Clothing,Medpoint,WeaponShop,Ripperdoc,CyberwareShop,MeleeWeaponVendor,Netrunner,Outpost,GangWatch",0],
+["worldRainIntensity",2,0,"NoRain,LightRain,HeavyRain",0],
+["worldRoadMaterial",2,0,"Concrete,ConcreteDestroyed,Dirt,HardenedDirtDestroyed",0],
+["worldRotatingMeshNodeAxis",2,0,"X,Y,Z",0],
+["worldSpeedSplineOrientationMarkerType",2,0,"UseSplineOrientation,WorldSpace,LocalSpace,KeepYawRoll_WorldSpacePitch,KeepPitchYaw_WorldSpaceRoll,KeepPitchRoll_WorldSpaceYaw,KeepYaw_WorldSpacePitchRoll,KeepRoll_WorldSpacePitchYaw,KeepPitch_WorldSpaceYawRoll",0],
+["worldStreamingDataGroup",0,0,"Base,EP1",0],
+["worldStreamingSectorCategory",0,0,"Unknown,Exterior,Interior,Quest,Navigation,AlwaysLoaded",-1],
+["worldStreamingTestCheckpointType",2,0,"BeginMove,EndMove",0],
+["worldTrafficLanePersistentFlags",1,0,"FromRoadSpline,Bidirectional,PatrolRoute,Pavement,Road,Intersection,NeverDeadEnd,TrafficDisabled,CrossWalk,GPSOnly,ShowDebug,Blockade,Yield,NoAIDriving,Highway,NoAutodrive",[1,1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,-49152]],
+["worldTrafficLightColor",2,0,"GREEN,RED,YELLOW,INVALID",0],
+["worldTrafficMovementBehavior",2,0,"Pedestrian,Car",0],
+["worldTrafficSplineNodeUsage",2,0,"Pavement,Road",0],
+["worldTrafficSpotDirection",2,0,"Forward,Backward,Both",0],
+["worldenvUtilsEBlendParamsType",2,0,"EBPS_Tick,EBPS_Game,EBPS_Frame",0],
+["worldgeometryDescriptionQueryFlags",2,0,"DistanceVector,CollisionNormal,ObstacleDepth,UpExtent,DownExtent,TopExtent,TopPoint,BehindPoint",[1,1,2,4,8,16,32,64]],
+["worldgeometryDescriptionQueryStatus",2,0,"OK,NoGeometry,UpVectorSameAsDirection",0],
+["worldgeometryProbingStatus",2,0,"None,StillInObstacle,GeometryDiverged,Failure",0],
+["worldgeometryaverageNormalDetectionHelperQueryStatus",2,0,"Finished,NoGeometry",0],
+["worlduiEntryVisibility",2,0,"TierVisibility,ForceShow,ForceHide",0]
+  ];
+  const T = ["int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t","uint64_t"];
+  const Z = [[1,true],[2,true],[4,true],[8,true],[1,false],[2,false],[4,false],[8,false]];
+  const index = new Map(), alias = new Map(), cache = new Map();
+  for (let i = 0; i < D.length; i++) index.set(D[i][0], i);
+  for (let i = 0; i < D.length; i++) if (D[i][2]) for (const a of D[i][2]) if (!index.has(a) && !alias.has(a)) alias.set(a, i);
+  const all = Object.freeze(D.map(e => e[0]));
+  function name(n) { if (typeof n !== "string") throw TypeError("Enum name must be a string"); return n; }
+  function find(n) { n = name(n); const i = index.has(n) ? index.get(n) : alias.get(n); return i === undefined ? -1 : i; }
+  function decode(i) {
+    if (cache.has(i)) return cache.get(i);
+    const e = D[i], names = e[3] ? e[3].split(",") : [], spec = e[4], members = [], byName = new Map(), byValue = new Map();
+    for (let k = 0, v = 0; k < names.length; k++) {
+      if (typeof spec === "number") v = spec + k;
+      else if (spec[0] === "s") v = spec[k + 1];
+      else v = k ? v + spec[k] : spec[0];
+      members.push(Object.freeze({name: names[k], value: v}));
+      byName.set(names[k], v);
+      if (!byValue.has(String(v))) byValue.set(String(v), names[k]);
+    }
+    const t = T[e[1]];
+    const out = {info: Object.freeze({name: e[0], type: t, size: Z[e[1]][0], signed: Z[e[1]][1], aliases: Object.freeze(e[2] ? e[2].slice() : []), members: Object.freeze(members)}), byName, byValue};
+    cache.set(i, out);
+    return out;
+  }
+  function valueKey(v) {
+    if (typeof v === "number") return Number.isSafeInteger(v) ? String(v) : null;
+    if (typeof v === "bigint") return v.toString();
+    if (typeof v === "string" && /^-?(0|[1-9][0-9]*)$/.test(v) && v !== "-0") return v;
+    throw TypeError("Enum value must be an integer number, bigint or decimal string");
+  }
+  function get(n) { const i = find(n); return i < 0 ? null : decode(i).info; }
+  function has(n) { return find(n) >= 0; }
+  function names() { return all; }
+  function valueName(n, v) { const k = valueKey(v), i = find(n); if (i < 0 || k === null) return null; const r = decode(i).byValue.get(k); return r === undefined ? null : r; }
+  function valueOf(n, m) { if (typeof m !== "string") throw TypeError("Member name must be a string"); const i = find(n); if (i < 0) return null; const r = decode(i).byName.get(m); return r === undefined ? null : r; }
+  return Object.freeze({count: D.length, get, has, names, valueName, valueOf, source: S});
+})();
+
+// Local RED4ext-shaped RTTI system (CRTTISystem facade). Pure JS: no host calls, no engine memory.
+// Everything registered here is invisible to REDengine; engine type lookups return null like upstream nullptr.
+// Upstream reference: RED4ext.SDK include/RED4ext/{RTTISystem,RTTITypes,RTTI/IType,Scripting/*,Dump/Reflection}.hpp
+function createRttiRegistry({hashing = null, engineEnums = null, limits} = {}) {
+  const lim = {types: 2048, functions: 2048, properties: 256, depth: 8, params: 32, arrayLength: 4096, nodes: 65536};
+  if (limits !== undefined) {
+    if (!limits || typeof limits !== "object") throw Error("Invalid RTTI limits");
+    for (const k of Object.keys(limits)) {
+      if (!Object.prototype.hasOwnProperty.call(lim, k) || !Number.isSafeInteger(limits[k]) || limits[k] < 1) throw Error("Invalid RTTI limit: " + k);
+      lim[k] = Math.min(lim[k], limits[k]);
+    }
+  }
+  Object.freeze(lim);
+  // rtti::ERTTIType (RTTI/ERTTIType.hpp) and IType::GetTypeName strings (RTTI/IType-inl.hpp).
+  const ERTTIType = Object.freeze({Name: 0, Fundamental: 1, Class: 2, Array: 3, Simple: 4, Enum: 5, StaticArray: 6, NativeArray: 7, Pointer: 8,
+    Handle: 9, WeakHandle: 10, ResourceReference: 11, ResourceAsyncReference: 12, BitField: 13, LegacySingleChannelCurve: 14, ScriptReference: 15, FixedArray: 16});
+  const RT_NAMES = Object.freeze(Object.fromEntries(Object.entries(ERTTIType).map(([k, v]) => [v, v <= 15 ? "RT_" + k : "Unhandled ERTTITypeType"])));
+  const CLASS_FLAGS = ["isAbstract", "isNative", "isScriptedClass", "isScriptedStruct", "hasNoDefaultObjectSerialization", "isAlwaysTransient", "isImportOnly", "isPrivate", "isProtected", "isTestOnly", "isSavable"];
+  const CLASS_SHORT = {abstract: "isAbstract", native: "isNative", scripted: "isScriptedClass"};
+  const PROP_FLAGS = ["notSerializable", "notSerializableInCookedMode", "isScripted", "isReturn", "isLocalVar", "isOut", "isOptional", "isOverriding", "isPrivate", "isProtected", "isPublic", "inValueHolder", "isHandle", "isPersistent", "onlySerializableInCookedMode", "isSavable"];
+  const FN_FLAGS = ["isNative", "isStatic", "isFinal", "isEvent", "isExec", "isPrivate", "isProtected", "isPublic", "isConst", "isQuest", "isThreadsafe"];
+  const FN_SHORT = {static: "isStatic", native: "isNative", final: "isFinal", event: "isEvent", exec: "isExec", const: "isConst"};
+  const SCRIPTABLE = ["GetType", "GetNativeType", "GetClassName", "IsA", "CanBeDestructed", "AddRef", "Release", "GetRefCount"];
+  const reserved = new Set([...Object.getOwnPropertyNames(Object.prototype), "prototype", "__proto__"]);
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const validName = n => typeof n === "string" && /^[A-Za-z_][A-Za-z0-9_.]{0,127}$/.test(n) && !reserved.has(n);
+  const memberName = n => validName(n) && !n.includes(".") && !SCRIPTABLE.includes(n);
+  const isFn = f => typeof f === "function" && !["AsyncFunction", "AsyncGeneratorFunction", "GeneratorFunction"].includes(f.constructor?.name);
+  const MAX_VALUE_DEPTH = 64; // node depth limit shared by check/ser/unser and enforced at class registration
+  const thenable = r => r !== null && (typeof r === "object" || typeof r === "function") && typeof r.then === "function";
+  const SYSTEM = Object.freeze({owner: null, system: true});
+
+  function record(value, what) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("Expected plain " + what);
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== null && Object.getPrototypeOf(proto) !== null) throw Error("Expected plain " + what);
+    const keys = Reflect.ownKeys(value);
+    if (keys.some(k => typeof k !== "string" || !own(Object.getOwnPropertyDescriptor(value, k), "value"))) throw Error("Invalid " + what + " fields");
+    return keys;
+  }
+  function flagSet(input, names, shorthand, what) {
+    const out = Object.fromEntries(names.map(n => [n, false]));
+    if (input === undefined || input === null) return out;
+    for (const k of record(input, what)) {
+      const key = own(shorthand, k) ? shorthand[k] : k;
+      if (!names.includes(key) || typeof input[k] !== "boolean") throw Error("Invalid " + what + ": " + k);
+      out[key] = input[k];
+    }
+    return out;
+  }
+  const trueFlags = f => Object.keys(f).filter(k => f[k]).sort();
+
+  // ---- integers -------------------------------------------------------------------------------
+  const integer = (lo, hi) => x => Number.isSafeInteger(x) && x >= lo && x <= hi;
+  const decimal = (x, signed = false) => {
+    if (typeof x !== "string" || x.length > 20 || !/^(0|-?[1-9][0-9]*)$/.test(x)) return false;
+    const negative = x[0] === "-", digits = negative ? x.slice(1) : x;
+    if (negative && !signed) return false;
+    const limit = signed ? (negative ? "9223372036854775808" : "9223372036854775807") : "18446744073709551615";
+    return digits.length < limit.length || (digits.length === limit.length && digits <= limit);
+  };
+  // Enum values: int64 storage (CEnum::valueList); size<=4 -> Number, size 8 -> decimal string.
+  // signed: true/false restricts to the exact C range (engine enums); null accepts either (local enums).
+  function canonInt(v, size, mode, signed = null) {
+    let b;
+    if (typeof v === "number" && Number.isSafeInteger(v)) b = BigInt(v);
+    else if (typeof v === "string" && (decimal(v, true) || decimal(v))) b = BigInt(v);
+    else if (typeof v === "bigint") b = v;
+    else throw Error("Invalid integer value");
+    const bits = BigInt(size * 8);
+    let lo = mode === "bitfield" ? 0n : -(1n << (bits - 1n)), hi = mode === "bitfield" || size < 8 ? (1n << bits) - 1n : (1n << 63n) - 1n;
+    if (mode === "enum" && signed === true) hi = (1n << (bits - 1n)) - 1n;
+    if (mode === "enum" && signed === false) { lo = 0n; hi = (1n << bits) - 1n; }
+    if (b < lo || b > hi) throw Error("Integer out of range for size " + size);
+    return size === 8 ? String(b) : Number(b);
+  }
+  function canonU64(h) {
+    if (typeof h === "bigint" && h >= 0n && h < (1n << 64n)) return String(h);
+    if (typeof h === "number" && Number.isSafeInteger(h) && h >= 0) return String(h);
+    if (typeof h === "string" && decimal(h)) return h;
+    return null;
+  }
+  // Prefer RED4extMPHashing.CName.Hash (CName semantics: "None" -> 0), then plain FNV1a64.
+  const hashFn = !hashing ? null : typeof hashing.CName?.Hash === "function" ? n => hashing.CName.Hash(n)
+    : typeof hashing.FNV1a64 === "function" ? n => hashing.FNV1a64(n) : null;
+  function hashOf(name) {
+    if (!hashFn) throw Error("CName hashing unavailable");
+    const h = canonU64(hashFn(name));
+    if (h === null) throw Error("Invalid CName hash for " + name);
+    return h;
+  }
+
+  // ---- state ----------------------------------------------------------------------------------
+  let nextId = 0, fnIndex = 0, sealed = false;
+  const nextIdFn = () => ++nextId; // RTTIRegistrator::GetNextId: monotonic, never reused.
+  const types = new Map();          // name -> rec (builtins + local)
+  const byAsync = new Map();        // asyncId -> rec
+  const reservedIds = new Map();    // asyncId reserved via GetNextId -> owner ctx
+  const compound = new Map();       // cached compound recs (capped at lim.types * 4)
+  const engineCache = new Map();    // engine enum recs
+  const functions = new Map();      // global functions: name -> fn rec
+  const nativeToScript = new Map(), scriptToNative = new Map();
+  let callbacks = [];
+  const recOf = new WeakMap();      // public object -> rec
+  const instances = new WeakMap();  // instance -> state
+  const report = (ctx, phase, error) => { if (ctx.report) { try { ctx.report(ctx.entry, phase, error); } catch (_) {} } };
+
+  // ---- built-in types -------------------------------------------------------------------------
+  const isStr = x => typeof x === "string" && x.length <= 4096;
+  const SCALARS = [
+    ["Bool", 1, x => typeof x === "boolean", false], ["Int8", 1, integer(-128, 127), 0], ["Uint8", 1, integer(0, 255), 0],
+    ["Int16", 1, integer(-32768, 32767), 0], ["Uint16", 1, integer(0, 65535), 0], ["Int32", 1, integer(-2147483648, 2147483647), 0],
+    ["Uint32", 1, integer(0, 4294967295), 0], ["Int64", 1, x => decimal(x, true), "0"], ["Uint64", 1, x => decimal(x), "0"],
+    ["Float", 1, x => typeof x === "number" && Number.isFinite(x) && Number.isFinite(Math.fround(x)), 0],
+    ["Double", 1, x => typeof x === "number" && Number.isFinite(x), 0], ["String", 4, isStr, ""],
+    ["CName", 0, x => decimal(x), "0"], ["TweakDBID", 4, x => decimal(x), "0"]
+  ];
+  for (const [name, rtti, test, def] of SCALARS) {
+    const rec = {kind: "scalar", name, rtti, owner: null, test, def, asyncId: nextIdFn(), builtin: true};
+    rec.pub = typePub(rec, {});
+    types.set(name, rec); byAsync.set(rec.asyncId, rec);
+  }
+  const BUILTIN_COUNT = types.size;
+
+  // ---- type lookup ----------------------------------------------------------------------------
+  const COMPOUND = /^(array|handle|whandle|rRef|raRef|script_ref):(.+)$/, FIXED = /^(static|native):([1-9][0-9]{0,3}),(.+)$/;
+  const COMPOUND_RTTI = {array: 3, static: 6, native: 7, handle: 9, whandle: 10, rRef: 11, raRef: 12, script_ref: 15};
+  function lookupType(name) {
+    if (typeof name !== "string" || name.length > 512) return null;
+    const direct = types.get(name);
+    if (direct) return direct;
+    if (compound.has(name)) return compound.get(name);
+    const m = COMPOUND.exec(name), f = m ? null : FIXED.exec(name);
+    if (m || f) {
+      const prefix = m ? m[1] : f[1], inner = lookupType(m ? m[2] : f[3]);
+      if (!inner || (inner.nesting ?? 0) >= lim.depth) return null;
+      if (["handle", "whandle", "rRef", "raRef"].includes(prefix) && inner.kind !== "class") return null;
+      const kind = {array: "array", static: "array", native: "array", handle: "handle", whandle: "handle", rRef: "ref", raRef: "ref", script_ref: "sref"}[prefix];
+      const rec = {kind, prefix, name, rtti: COMPOUND_RTTI[prefix], owner: null, inner, length: f ? Number(f[2]) : null, compound: true, nesting: (inner.nesting ?? 0) + 1};
+      rec.pub = typePub(rec, compoundExtra(rec));
+      if (compound.size < lim.types * 4) compound.set(name, rec); // past the cap: built per lookup, not retained
+      return rec;
+    }
+    return engineEnum(name);
+  }
+  function compoundExtra(rec, ctx = SYSTEM) {
+    const extra = {GetInnerType: () => pub(rec.inner, ctx)};
+    if (rec.kind === "array") extra.GetMaxLength = () => rec.prefix === "array" ? -1 : rec.length; // CRTTIBaseArrayType::GetMaxLength (dyn array ret -1)
+    return extra;
+  }
+  function engineEnum(name) {
+    if (!engineEnums || typeof engineEnums.get !== "function" || !validName(name)) return null;
+    if (engineCache.has(name)) return engineCache.get(name);
+    let raw = null;
+    try { raw = engineEnums.get(name); } catch (_) { raw = null; }
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.members)) return null;
+    // RED4extMPNativeEnums.get(): {type: "int8_t".."uint64_t", size: 1|2|4|8, signed: boolean} (src/native-enums.js).
+    const C_TYPES = {int8_t: [1, true], uint8_t: [1, false], int16_t: [2, true], uint16_t: [2, false], int32_t: [4, true], uint32_t: [4, false], int64_t: [8, true], uint64_t: [8, false]};
+    const ct = typeof raw.type === "string" && own(C_TYPES, raw.type) ? C_TYPES[raw.type] : null;
+    const size = [1, 2, 4, 8].includes(raw.size) ? raw.size : ct ? ct[0] : null;
+    if (size === null || (ct && ct[0] !== size)) return null; // unknown width: never guess
+    const signed = typeof raw.signed === "boolean" ? raw.signed : ct ? ct[1] : null;
+    if (ct && signed !== ct[1]) return null;
+    let rec;
+    try {
+      rec = enumRec({name, size, signed, members: raw.members.map(m => ({name: String(m?.name), value: m?.value}))}, null, true);
+    } catch (_) { return null; }
+    engineCache.set(name, rec);
+    return rec;
+  }
+  function permitted(ctx, rec) {
+    const dep = rec;
+    if (!dep.owner || ctx === SYSTEM || dep.owner === ctx.owner) return rec;
+    if (!ctx.deps.includes(dep.owner)) throw Error("Undeclared type dependency: " + dep.owner);
+    return rec;
+  }
+  const namedRoots = rec => rec.compound ? namedRoots(rec.inner) : [rec];
+  function resolveRef(ctx, ref) {
+    const rec = typeof ref === "string" ? lookupType(ref) : (ref && typeof ref === "object" ? recOf.get(ref) : null);
+    if (!rec || rec.dead) throw Error("Unknown type: " + (typeof ref === "string" ? ref : "<object>"));
+    namedRoots(rec).forEach(r => permitted(ctx, r));
+    return rec;
+  }
+  // Caller-side gate for anything that creates, destroys or runs code of a type: the calling plugin must own the
+  // type (every named root of a compound) or have declared a dependency on its owner. Looking at a type stays free.
+  function usable(ctx, rec) {
+    if (ctx === SYSTEM) return rec;
+    ctx.requireActive();
+    namedRoots(rec).forEach(r => permitted(ctx, r));
+    return rec;
+  }
+  function callable(ctx, f) {
+    if (ctx === SYSTEM || !f.owner || f.owner === ctx.owner) return f;
+    if (!ctx.deps.includes(f.owner)) throw Error("Undeclared function dependency: " + f.owner);
+    return f;
+  }
+  // Compound types get a per-plugin view so Construct/FromString/Unserialize/GetInnerType carry the caller.
+  function compoundView(rec, ctx) {
+    rec.views ??= new WeakMap();
+    if (!rec.views.has(ctx)) rec.views.set(ctx, typePub(rec, compoundExtra(rec, ctx), ctx));
+    return rec.views.get(ctx);
+  }
+  const pub = (rec, ctx) => rec.kind === "class" ? classView(rec, ctx) : rec.compound && ctx !== SYSTEM ? compoundView(rec, ctx) : rec.pub;
+
+  // ---- value semantics ------------------------------------------------------------------------
+  const fail = rec => { throw Error("Invalid value for " + rec.name); };
+  const budget = () => ({nodes: 0, depth: 0, seen: new Set()});
+  function isA(cls, base) { for (let c = cls; c; c = c.parent) if (c === base) return true; return false; }
+  function liveInstance(v) { const s = instances.get(v); return s && !s.destructed ? s : null; }
+  function check(rec, v, b = budget(), depth = 0) {
+    if (++b.nodes > lim.nodes || depth > MAX_VALUE_DEPTH) throw Error("Typed value exceeds limits");
+    switch (rec.kind) {
+      case "scalar": if (!rec.test(v)) fail(rec); return;
+      case "enum": try { if (canonInt(v, rec.size, "enum", rec.signed) !== v) fail(rec); } catch (_) { fail(rec); } return;
+      case "bitfield": try { if (canonInt(v, rec.size, "bitfield") !== v) fail(rec); } catch (_) { fail(rec); } return;
+      case "class": { const s = liveInstance(v); if (!s || !isA(s.cls, rec)) fail(rec); return; }
+      case "handle": { if (v === null) return; const s = liveInstance(v); if (!s || !isA(s.cls, rec.inner)) fail(rec); return; }
+      case "ref": if (!decimal(v)) fail(rec); return;
+      case "sref": if (v !== null) check(rec.inner, v, b, depth + 1); return;
+      case "array": {
+        if (!Array.isArray(v) || v.length > lim.arrayLength || Reflect.ownKeys(v).length !== v.length + 1) fail(rec);
+        if (rec.prefix === "static" && v.length > rec.length) fail(rec);
+        if (rec.prefix === "native" && v.length !== rec.length) fail(rec);
+        for (let i = 0; i < v.length; i++) { const d = Object.getOwnPropertyDescriptor(v, String(i)); if (!d || !own(d, "value")) fail(rec); check(rec.inner, d.value, b, depth + 1); }
+        return;
+      }
+    }
+    fail(rec);
+  }
+  function expect(rec, v) { try { check(rec, v); } catch (e) { if (/^Invalid value for /.test(e.message)) fail(rec); throw e; } }
+  function valid(rec, v) { try { check(rec, v); return true; } catch (_) { return false; } }
+  // ctx: the plugin on whose behalf instances are created (their GetType()/GetNativeType() views carry it).
+  function construct(rec, ctx = SYSTEM) {
+    switch (rec.kind) {
+      case "scalar": return rec.def;
+      case "enum": case "bitfield": return rec.size === 8 ? "0" : 0;
+      case "class": return createInstance(rec, ctx, undefined);
+      case "handle": case "sref": return null;
+      case "ref": return "0";
+      case "array": return Object.freeze(rec.prefix === "native" ? Array.from({length: rec.length}, () => construct(rec.inner, ctx)) : []);
+    }
+    throw Error("Cannot construct " + rec.name);
+  }
+  function copy(rec, v) {
+    switch (rec.kind) {
+      case "class": { const s = instances.get(v); const out = createInstance(s.cls, s.ctx, undefined); copyProps(s.cls, out, v); return out; }
+      case "sref": return v === null ? null : copy(rec.inner, v);
+      case "array": return Object.freeze(v.map(x => copy(rec.inner, x)));
+      default: return v; // scalars, enums, bitfields, refs; handles keep identity
+    }
+  }
+  function copyProps(cls, target, source) {
+    const t = instances.get(target), s = instances.get(source);
+    for (const p of allProps(cls)) if (s.values.has(p.name)) t.values.set(p.name, copy(p.type, s.values.get(p.name)));
+  }
+  function equal(rec, a, b) {
+    switch (rec.kind) {
+      case "class": {
+        const sa = instances.get(a), sb = instances.get(b);
+        if (sa.cls !== sb.cls) return false;
+        return allProps(sa.cls).every(p => equal(p.type, sa.values.get(p.name), sb.values.get(p.name)));
+      }
+      case "sref": return a === null || b === null ? a === b : equal(rec.inner, a, b);
+      case "array": return a.length === b.length && a.every((x, i) => equal(rec.inner, x, b[i]));
+      default: return a === b; // handles compare identity (pointer equality)
+    }
+  }
+  function assign(rec, target, source) {
+    expect(rec, source);
+    if (rec.kind !== "class") return copy(rec, source);
+    check(rec, target);
+    copyProps(rec, target, source);
+    return target;
+  }
+  function ser(rec, v, b, depth = 0) {
+    if (++b.nodes > lim.nodes || depth > MAX_VALUE_DEPTH) throw Error("Typed value exceeds limits");
+    switch (rec.kind) {
+      case "class": case "handle": {
+        if (v === null) return null;
+        if (b.seen.has(v)) throw Error("Cyclic reference cannot be serialized");
+        b.seen.add(v);
+        const s = instances.get(v), out = {$type: s.cls.name};
+        for (const p of allProps(s.cls)) out[p.name] = ser(p.type, s.values.get(p.name), b, depth + 1);
+        b.seen.delete(v);
+        return out;
+      }
+      case "sref": return v === null ? null : ser(rec.inner, v, b, depth + 1);
+      case "array": return v.map(x => ser(rec.inner, x, b, depth + 1));
+      default: return v;
+    }
+  }
+  function unser(rec, j, b, depth = 0, ctx = SYSTEM) {
+    if (++b.nodes > lim.nodes || depth > MAX_VALUE_DEPTH) throw Error("Typed value exceeds limits");
+    switch (rec.kind) {
+      case "handle": if (j === null) return null; return unser(rec.inner, j, b, depth + 1, ctx);
+      case "class": {
+        const keys = record(j, "serialized instance");
+        let cls = rec;
+        if (own(j, "$type")) {
+          const t = types.get(j.$type);
+          if (!t || t.kind !== "class" || !isA(t, rec)) throw Error("Invalid serialized type for " + rec.name);
+          // A subclass picked by the data is chosen by the caller: it needs the caller's dependency on its owner.
+          if (t !== rec) permitted(ctx, t);
+          cls = t;
+        }
+        const inst = createInstance(cls, ctx, undefined), s = instances.get(inst);
+        for (const k of keys) {
+          if (k === "$type") continue;
+          const p = findProp(cls, k);
+          if (!p) throw Error("Unknown property " + k + " for " + cls.name);
+          const value = unser(p.type, j[k], b, depth + 1, ctx);
+          check(p.type, value);
+          s.values.set(p.name, value);
+        }
+        return inst;
+      }
+      case "sref": return j === null ? null : unser(rec.inner, j, b, depth + 1, ctx);
+      case "array": {
+        if (!Array.isArray(j)) fail(rec);
+        const out = Object.freeze(j.map(x => unser(rec.inner, x, b, depth + 1, ctx)));
+        check(rec, out);
+        return out;
+      }
+      default: check(rec, j); return j;
+    }
+  }
+  function toStr(rec, v) {
+    check(rec, v);
+    switch (rec.kind) {
+      case "scalar": return typeof v === "string" ? v : String(v);
+      case "enum": { const n = enumName(rec, v); if (n === null) throw Error("No enumerator with value " + v + " in " + rec.name); return n; }
+      case "bitfield": {
+        const bv = BigInt(v);
+        // Unnamed set bits have no textual form: refuse instead of silently dropping them (like enum ToString).
+        if (bv & ~BigInt(rec.validBits)) throw Error("Unnamed bits set in value " + v + " for " + rec.name);
+        return rec.bitNames.map((n, i) => n !== null && (bv >> BigInt(i)) & 1n ? n : null).filter(n => n !== null).join("|"); }
+      default: return JSON.stringify(ser(rec, v, budget()));
+    }
+  }
+  function fromStr(rec, text, ctx = SYSTEM) {
+    if (typeof text !== "string" || text.length > 65536) throw Error("Cannot parse " + rec.name);
+    const bad = () => { throw Error("Cannot parse " + rec.name + ": " + text.slice(0, 64)); };
+    switch (rec.kind) {
+      case "scalar": {
+        let v = text;
+        if (rec.name === "Bool") { if (text !== "true" && text !== "false") bad(); v = text === "true"; }
+        else if (rec.def === 0) {
+          const re = rec.name === "Float" || rec.name === "Double" ? /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/ : /^-?(0|[1-9][0-9]*)$/;
+          if (!re.test(text)) bad();
+          v = Number(text);
+        }
+        if (!rec.test(v)) bad();
+        return v;
+      }
+      case "enum": { const v = enumValue(rec, text); if (v === null) bad(); return v; }
+      case "bitfield": {
+        let bv = 0n;
+        if (text !== "") for (const n of text.split("|")) { const i = rec.bitNames.indexOf(n); if (n === "" || i < 0) bad(); bv |= 1n << BigInt(i); }
+        return canonInt(bv, rec.size, "bitfield");
+      }
+      default: { let j; try { j = JSON.parse(text); } catch (_) { bad(); } return unser(rec, j, budget(), 0, ctx); }
+    }
+  }
+
+  // ---- public IType ---------------------------------------------------------------------------
+  function common(rec, ctx = SYSTEM) {
+    return {
+      GetName: () => rec.name, GetType: () => rec.rtti, GetTypeName: () => RT_NAMES[rec.rtti],
+      // IType::GetComputedName (RTTI/IType-inl.hpp) = "script_ref:" + name; CClass/CEnum/CBitfield cache the same value.
+      GetComputedName: () => "script_ref:" + rec.name,
+      GetSize: () => null, GetAlignment: () => null, // no binary layout in a JS registry
+      IsValid: v => valid(rec, v), Construct: () => construct(usable(ctx, rec), ctx),
+      // IType::Destruct on an instance of this type only (an Int32 type cannot destroy a class instance).
+      Destruct: v => {
+        if (rec.kind !== "class") return false;
+        const s = liveInstance(v);
+        if (!s || !isA(s.cls, rec)) return false;
+        usable(ctx, rec);
+        destructInstance(v, s);
+        return true;
+      },
+      IsEqual: (a, b) => valid(rec, a) && valid(rec, b) && equal(rec, a, b),
+      Assign: (target, source) => assign(rec, target, source), Move: (target, source) => assign(rec, target, source),
+      ToString: v => toStr(rec, v), FromString: text => fromStr(usable(ctx, rec), text, ctx),
+      Serialize: v => { check(rec, v); return ser(rec, v, budget()); },
+      Unserialize: json => { const v = unser(usable(ctx, rec), json, budget(), 0, ctx); check(rec, v); return v; }
+    };
+  }
+  function typePub(rec, extra, ctx = SYSTEM) {
+    const p = Object.freeze({...common(rec, ctx), name: rec.name, ...extra});
+    recOf.set(p, rec);
+    return p;
+  }
+
+  // ---- enums / bitfields ----------------------------------------------------------------------
+  function enumName(rec, v) { const m = rec.members.find(x => x.value === v); return m ? m.name : null; }
+  function enumValue(rec, n) { const m = rec.members.find(x => x.name === n) || rec.aliases.find(x => x.name === n); return m ? m.value : null; }
+  const enumMemberName = (n, engine) => typeof n === "string" && (engine ? n.length > 0 && n.length <= 256 : /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(n) && !reserved.has(n));
+  function enumRec(desc, ctx, engine = false) {
+    if (![1, 2, 4, 8].includes(desc.size)) throw Error("Invalid enum size");
+    const list = (arr, what) => {
+      if (arr === undefined && what === "aliases") return [];
+      if (!Array.isArray(arr) || arr.length > 4096) throw Error("Invalid enum " + what);
+      return arr.map(m => {
+        if (!m || typeof m !== "object" || !enumMemberName(m.name, engine)) throw Error("Invalid enum member name");
+        return Object.freeze({name: m.name, value: canonInt(m.value, desc.size, "enum", desc.signed ?? null)});
+      });
+    };
+    const members = list(desc.members, "members"), aliases = list(desc.aliases, "aliases");
+    const names = [...members, ...aliases].map(m => m.name);
+    if (new Set(names).size !== names.length) throw Error("Duplicate enum member name");
+    const rec = {kind: "enum", name: desc.name, rtti: ERTTIType.Enum, owner: engine ? null : ctx.owner, size: desc.size, members, aliases,
+      signed: engine ? desc.signed ?? null : null, flags: Object.freeze({isScripted: !!desc.flags?.isScripted}), engine, asyncId: engine ? null : 0};
+    rec.pub = typePub(rec, {
+      actualSize: rec.size, signed: rec.signed, flags: rec.flags, IsEngine: engine, owner: rec.owner,
+      hashList: Object.freeze(members.map(m => m.name)), valueList: Object.freeze(members.map(m => m.value)),
+      aliasList: Object.freeze(aliases.map(m => m.name)), aliasValueList: Object.freeze(aliases.map(m => m.value)),
+      GetValueName: v => { try { return enumName(rec, canonInt(v, rec.size, "enum", rec.signed)); } catch (_) { return null; } },
+      GetValueByName: n => typeof n === "string" ? enumValue(rec, n) : null
+    });
+    return rec;
+  }
+  function bitfieldRec(desc, ctx) {
+    if (![1, 2, 4, 8].includes(desc.size)) throw Error("Invalid bitfield size");
+    if (!Array.isArray(desc.bits) || desc.bits.length > desc.size * 8) throw Error("Invalid bitfield bits");
+    const bitNames = Array.from({length: 64}, (_, i) => i < desc.bits.length ? desc.bits[i] : null);
+    let valid = 0n;
+    bitNames.forEach((n, i) => {
+      if (n === null || n === undefined) { bitNames[i] = null; return; }
+      if (!enumMemberName(n, false)) throw Error("Invalid bit name");
+      valid |= 1n << BigInt(i);
+    });
+    const named = bitNames.filter(n => n !== null);
+    if (new Set(named).size !== named.length) throw Error("Duplicate bit name");
+    Object.freeze(bitNames);
+    const rec = {kind: "bitfield", name: desc.name, rtti: ERTTIType.BitField, owner: ctx.owner, size: desc.size, bitNames,
+      flags: Object.freeze({isScripted: !!desc.flags?.isScripted}), validBits: canonInt(valid, desc.size, "bitfield")};
+    rec.pub = typePub(rec, {
+      actualSize: rec.size, flags: rec.flags, owner: rec.owner, bitNames, validBits: rec.validBits,
+      GetBitName: i => Number.isInteger(i) && i >= 0 && i < 64 ? bitNames[i] : null,
+      GetBitByName: n => { const i = typeof n === "string" ? bitNames.indexOf(n) : -1; return i < 0 ? null : i; }
+    });
+    return rec;
+  }
+
+  // ---- classes, properties, instances ---------------------------------------------------------
+  function allProps(cls) { const chain = []; for (let c = cls; c; c = c.parent) chain.unshift(c); return chain.flatMap(c => c.props); }
+  function findProp(cls, name) { for (let c = cls; c; c = c.parent) { const p = c.props.find(x => x.name === name); if (p) return p; } return null; }
+  function propRec(desc, parent, ctx) {
+    if (!desc || typeof desc !== "object") throw Error("Invalid property descriptor");
+    let name = desc.name;
+    // CProperty ctor strips a leading "m_" member prefix (Scripting/CProperty-inl.hpp).
+    if (typeof name === "string" && name.startsWith("m_")) name = name.slice(2);
+    if (!memberName(name)) throw Error("Invalid property name: " + desc.name);
+    if (desc.group !== undefined && desc.group !== null && !validName(desc.group)) throw Error("Invalid property group");
+    const p = {name, type: resolveRef(ctx, desc.type), group: desc.group ?? null, parent,
+      flags: Object.freeze(flagSet(desc.flags, PROP_FLAGS, {scripted: "isScripted", out: "isOut", optional: "isOptional"}, "property flag"))};
+    p.pub = propPub(p, SYSTEM);
+    return p;
+  }
+  // Plugin-scoped views re-check the *calling* plugin on every method call (unloaded plugins lose access).
+  function guard(ctx, obj) {
+    if (ctx === SYSTEM) return obj;
+    const out = {};
+    for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(obj))) {
+      if (own(d, "value") && typeof d.value === "function") { const fn = d.value; d.value = (...args) => { ctx.requireActive(); return fn(...args); }; }
+      Object.defineProperty(out, k, d);
+    }
+    return out;
+  }
+  function propView(p, ctx) {
+    if (ctx === SYSTEM) return p.pub;
+    p.views ??= new WeakMap();
+    if (!p.views.has(ctx)) p.views.set(ctx, propPub(p, ctx));
+    return p.views.get(ctx);
+  }
+  function propPub(p, ctx) {
+    const target = inst => {
+      if (!p.parent) throw Error("Property has no parent class");
+      const s = liveInstance(inst);
+      if (!s || !isA(s.cls, p.parent)) throw Error("Instance is not a " + p.parent.name);
+      return s;
+    };
+    return Object.freeze(guard(ctx, {
+      name: p.name, type: pub(p.type, ctx), group: p.group, flags: p.flags, valueOffset: null,
+      get parent() { return p.parent ? classView(p.parent, ctx) : null; },
+      GetValue: inst => target(inst).values.get(p.name),
+      SetValue: (inst, v) => { const s = target(inst); expect(p.type, v); s.values.set(p.name, copy(p.type, v)); return true; },
+      IsEqual: (inst, v) => valid(p.type, v) && equal(p.type, target(inst).values.get(p.name), v),
+      GetValuePtr: () => { throw Error("Raw property pointers unavailable"); }
+    }));
+  }
+  function scriptableProto(cls) {
+    if (cls.proto) return cls.proto;
+    const state = self => { const s = instances.get(self); if (!s) throw Error("Not an RTTI instance"); return s; };
+    cls.proto = Object.freeze({
+      GetType() { return state(this).view; },
+      GetNativeType() { const s = state(this); for (let c = s.cls; c; c = c.parent) if (c.flags.isNative) return classView(c, s.ctx); return null; },
+      GetClassName() { return state(this).cls.name; },
+      IsA(x) { const r = typeof x === "string" ? types.get(x) : recOf.get(x); return !!r && isA(state(this).cls, r); },
+      CanBeDestructed() { return true; },
+      AddRef() { return ++state(this).refs; },
+      Release() { const s = state(this); if (s.refs <= 0) throw Error("Reference count underflow"); return --s.refs; },
+      GetRefCount() { return state(this).refs; }
+    });
+    return cls.proto;
+  }
+  function createInstance(cls, ctx, initial) {
+    if (cls.dead) throw Error("Type unregistered: " + cls.name);
+    if (cls.flags.isAbstract) throw Error("Cannot instantiate abstract class: " + cls.name);
+    const view = classView(cls, ctx);
+    const inst = Object.create(scriptableProto(cls)), values = new Map(), s = {cls, view, ctx, values, refs: 0, destructed: false};
+    instances.set(inst, s);
+    for (const p of allProps(cls)) {
+      values.set(p.name, construct(p.type, ctx));
+      Object.defineProperty(inst, p.name, {enumerable: true, configurable: false,
+        get() { if (s.destructed) throw Error("Instance destructed"); return values.get(p.name); },
+        set(v) { if (s.destructed) throw Error("Instance destructed"); expect(p.type, v); values.set(p.name, copy(p.type, v)); }});
+    }
+    Object.seal(inst);
+    if (initial !== undefined) {
+      for (const k of record(initial, "initial values")) {
+        const p = findProp(cls, k);
+        if (!p) throw Error("Unknown property " + k + " for " + cls.name);
+        expect(p.type, initial[k]);
+        values.set(p.name, copy(p.type, initial[k]));
+      }
+    }
+    notify(s, inst, "create");
+    return inst;
+  }
+  function destructInstance(inst, s) {
+    s.destructed = true;
+    notify(s, inst, "destroy");
+    s.values.clear();
+  }
+  function notify(s, inst, event) {
+    for (let c = s.cls; c; c = c.parent) for (const l of [...c.listeners]) {
+      try { const r = l.fn(inst, event); if (thenable(r)) { Promise.resolve(r).catch(() => {}); throw Error("Async listener not supported"); } }
+      catch (e) { report(l.ctx, "RTTIListener", e); }
+    }
+  }
+  function byValueReaches(rec, target) {
+    if (rec === target) return true;
+    if (rec.kind === "array" && rec.prefix === "native") return byValueReaches(rec.inner, target);
+    if (rec.kind === "class") return allProps(rec).some(p => byValueReaches(p.type, target));
+    return false;
+  }
+  // Deepest value node below rec when stored by value (handles stop: their targets are separate objects).
+  function valueDepth(t) {
+    if (t.kind === "array" || t.kind === "sref") return 1 + valueDepth(t.inner);
+    if (t.kind !== "class") return 0;
+    if (t.valueDepth !== undefined) return t.valueDepth;
+    // Memoized: props are fixed once registered (ClearScriptedData only removes, so a stale value is conservative).
+    return t.valueDepth = allProps(t).reduce((m, p) => Math.max(m, 1 + valueDepth(p.type)), 0);
+  }
+  function classView(rec, ctx) {
+    rec.views ??= new WeakMap();
+    if (rec.views.has(ctx)) return rec.views.get(ctx);
+    const plugin = () => {
+      if (ctx === SYSTEM) throw Error("Plugin RTTI facade required");
+      ctx.requireActive();
+      if (rec.dead) throw Error("Type unregistered: " + rec.name);
+    };
+    const ownerOnly = () => { plugin(); if (rec.owner !== ctx.owner) throw Error("Type owned by " + rec.owner); };
+    const instanceOf = inst => { const s = liveInstance(inst); if (!s || !isA(s.cls, rec)) throw Error("Instance is not a " + rec.name); return s; };
+    // Creating, initializing or destroying instances runs the owner's listeners and needs a declared dependency.
+    const use = () => usable(ctx, rec);
+    const view = Object.freeze(guard(ctx, {
+      ...common(rec, ctx), name: rec.name, flags: rec.flags, owner: rec.owner, IsEngine: false,
+      parent: rec.parent ? classView(rec.parent, ctx) : null,
+      GetParent: () => rec.parent ? classView(rec.parent, ctx) : null,
+      IsA: x => { const r = typeof x === "string" ? types.get(x) : recOf.get(x); return !!r && isA(rec, r); },
+      GetProperty: n => { const p = findProp(rec, n); return p ? propView(p, ctx) : null; },
+      GetProperties: () => allProps(rec).map(p => propView(p, ctx)),
+      // CClass::GetFunction: static functions first, then member functions, then parents (RTTITypes-inl.hpp).
+      GetFunction: n => { for (let c = rec; c; c = c.parent) { const f = c.staticFuncs.find(x => x.shortName === n) || c.funcs.find(x => x.shortName === n); if (f) return fnView(f, ctx); } return null; },
+      GetFunctions: () => rec.funcs.map(f => fnView(f, ctx)),
+      GetStaticFunctions: () => rec.staticFuncs.map(f => fnView(f, ctx)),
+      RegisterFunction: desc => { plugin(); permitted(ctx, rec); return fnView(addFunction(desc, ctx, rec), ctx); },
+      ClearScriptedData: () => {
+        ownerOnly();
+        rec.props = rec.props.filter(p => !p.flags.isScripted);
+        for (const list of [rec.funcs, rec.staticFuncs]) for (const f of list.filter(x => !x.flags.isNative)) removeFunction(f);
+        return true;
+      },
+      AddListener: fn => {
+        plugin(); permitted(ctx, rec);
+        if (!isFn(fn)) throw Error("Invalid listener");
+        const l = {fn, ctx};
+        rec.listeners.add(l);
+        const off = () => rec.listeners.delete(l);
+        ctx.listeners.add(off);
+        return off;
+      },
+      CreateInstance: (initial = undefined) => { use(); return createInstance(rec, ctx, initial); },
+      ConstructCls: (initial = undefined) => { use(); return createInstance(rec, ctx, initial); },
+      DestructCls: inst => { use(); const s = instanceOf(inst); destructInstance(inst, s); return true; },
+      InitializeProperties: inst => { use(); const s = instanceOf(inst); for (const p of allProps(s.cls)) s.values.set(p.name, construct(p.type, ctx)); return inst; }
+    }));
+    recOf.set(view, rec);
+    rec.views.set(ctx, view);
+    return view;
+  }
+
+  // ---- functions ------------------------------------------------------------------------------
+  function functionCount() { let n = functions.size; for (const r of types.values()) if (r.kind === "class") n += r.funcs.length + r.staticFuncs.length; return n; }
+  function makeParam(ctx, p) {
+    const desc = typeof p === "string" ? null : p;
+    if (!desc) throw Error("Invalid parameter descriptor");
+    return propRec({name: desc.name, type: desc.type, flags: {isOut: !!desc.out, isOptional: !!desc.optional}}, null, ctx);
+  }
+  function addFunction(desc, ctx, parent) {
+    if (!desc || typeof desc !== "object") throw Error("Invalid function descriptor");
+    const name = desc.name;
+    if (!(parent ? memberName(name) : validName(name))) throw Error("Invalid function name: " + name);
+    if (desc.fullName !== undefined && !validName(desc.fullName)) throw Error("Invalid function full name");
+    if (!isFn(desc.impl)) throw Error("Function impl must be a synchronous function");
+    const params = desc.params ?? [];
+    if (!Array.isArray(params) || params.length > lim.params) throw Error("Invalid function parameters");
+    if (functionCount() >= lim.functions) throw Error("Function registry limit reached");
+    const flags = flagSet(desc.flags, FN_FLAGS, FN_SHORT, "function flag");
+    if (!desc.flags || !own(desc.flags, "isNative") && !own(desc.flags, "native")) flags.isNative = true;
+    if (!parent) flags.isStatic = true;
+    const f = {name: desc.fullName ?? name, shortName: name, owner: ctx.owner, ctx, parent, flags: Object.freeze(flags), impl: desc.impl,
+      params: params.map(p => makeParam(ctx, p)), ret: null, regIndex: ++fnIndex, hash: null};
+    if (new Set(f.params.map(p => p.name)).size !== f.params.length) throw Error("Duplicate parameter name");
+    if (desc.returnType !== undefined && desc.returnType !== null) f.ret = propRec({name: "__return", type: desc.returnType, flags: {isReturn: true}}, null, ctx);
+    if (parent) {
+      const list = flags.isStatic ? parent.staticFuncs : parent.funcs;
+      if (parent.funcs.some(x => x.shortName === name) || parent.staticFuncs.some(x => x.shortName === name)) throw Error("Duplicate class function: " + parent.name + "." + name);
+      list.push(f);
+    } else {
+      if (functions.has(f.name)) throw Error("Function already registered by " + functions.get(f.name).owner + ": " + f.name);
+      functions.set(f.name, f);
+    }
+    return f;
+  }
+  function removeFunction(f) {
+    f.dead = true;
+    if (!f.parent) { if (functions.get(f.name) === f) functions.delete(f.name); return; }
+    for (const k of ["funcs", "staticFuncs"]) { const i = f.parent[k].indexOf(f); if (i >= 0) f.parent[k].splice(i, 1); }
+  }
+  function execute(f, self, args) {
+    if (f.dead) throw Error("Function unregistered: " + f.name);
+    f.ctx.requireActive();
+    if (args.length > f.params.length) throw Error("Invalid argument count");
+    let required = 0;
+    f.params.forEach((p, i) => { if (!p.flags.isOptional) required = i + 1; });
+    if (args.length < required) throw Error("Invalid argument count");
+    const values = f.params.map((p, i) => {
+      if (i >= args.length || (args[i] === undefined && p.flags.isOptional)) return construct(p.type, f.ctx);
+      try { check(p.type, args[i]); } catch (_) { throw Error("Invalid argument " + p.name + " for " + f.name + ": expected " + p.type.name); }
+      return copy(p.type, args[i]);
+    });
+    const result = self === undefined ? f.impl(...values) : f.impl(self, ...values);
+    if (thenable(result)) { Promise.resolve(result).catch(() => {}); throw Error("Async function not supported"); }
+    const outs = f.params.filter(p => p.flags.isOut);
+    const checkRet = (type, v, what) => {
+      if (!type) { if (v !== undefined) throw Error("Unexpected return value from " + f.name); return undefined; }
+      try { check(type, v); } catch (_) { throw Error("Invalid " + what + " from " + f.name + ": expected " + type.name); }
+      return v;
+    };
+    if (!outs.length) return checkRet(f.ret?.type, result, "return value");
+    // Out parameters follow the documented override convention: [result, out1, ...]
+    // https://docs.cyber.mp/guides/client/overrides/
+    if (!Array.isArray(result) || result.length !== outs.length + 1) throw Error("Function with out parameters must return [result, ...outs]");
+    return Object.freeze([checkRet(f.ret?.type, result[0], "return value"), ...outs.map((p, i) => checkRet(p.type, result[i + 1], "out parameter " + p.name))]);
+  }
+  function fnView(f, ctx) {
+    f.views ??= new WeakMap();
+    if (f.views.has(ctx)) return f.views.get(ctx);
+    const ownerOnly = () => {
+      if (ctx === SYSTEM) throw Error("Plugin RTTI facade required");
+      ctx.requireActive();
+      if (f.owner !== ctx.owner) throw Error("Function owned by " + f.owner);
+      if (f.dead) throw Error("Function unregistered: " + f.name);
+    };
+    // guard(): Execute and every other method also require the *calling* plugin to be active,
+    // in addition to the owner check inside execute().
+    const view = Object.freeze(guard(ctx, {
+      fullName: f.name, shortName: f.shortName, flags: f.flags, owner: f.owner,
+      get params() { return f.params.map(p => propView(p, ctx)); },
+      get returnType() { return f.ret ? propView(f.ret, ctx) : null; },
+      GetName: () => f.name, GetShortName: () => f.shortName, GetRegIndex: () => f.regIndex,
+      GetParent: () => f.parent ? classView(f.parent, ctx) : null,
+      // CBaseFunction::AddParam / SetReturnType return false when the type is unknown (Scripting/Functions-inl.hpp).
+      AddParam: (type, name, isOut = false, isOptional = false) => {
+        ownerOnly();
+        if (f.params.length >= lim.params) throw Error("Parameter limit reached");
+        let p;
+        try { p = makeParam(ctx, {name, type, out: !!isOut, optional: !!isOptional}); } catch (e) { if (/^Unknown type/.test(e.message)) return false; throw e; }
+        if (f.params.some(x => x.name === p.name)) throw Error("Duplicate parameter name");
+        f.params.push(p);
+        return true;
+      },
+      SetReturnType: type => {
+        ownerOnly();
+        let r;
+        try { r = propRec({name: "__return", type, flags: {isReturn: true}}, null, ctx); } catch (e) { if (/^Unknown type/.test(e.message)) return false; throw e; }
+        f.ret = r;
+        return true;
+      },
+      // Running another plugin's code needs a declared dependency on it (same rule as services.call).
+      Execute: (...args) => {
+        callable(ctx, f);
+        if (!f.parent || f.flags.isStatic) return execute(f, undefined, args);
+        const [self, ...rest] = args, s = liveInstance(self);
+        if (!s || !isA(s.cls, f.parent)) throw Error("Invalid context instance for " + f.parent.name + "." + f.shortName);
+        return execute(f, self, rest);
+      }
+    }));
+    f.views.set(ctx, view);
+    return view;
+  }
+
+  // ---- registration ---------------------------------------------------------------------------
+  const localTypes = () => [...types.values()].filter(r => !r.builtin);
+  function registerType(ctx, desc, asyncId) {
+    const keys = record(desc, "type descriptor");
+    if (!["class", "enum", "bitfield"].includes(desc.kind)) throw Error("Invalid type kind");
+    if (!validName(desc.name) || COMPOUND.test(desc.name)) throw Error("Invalid type name: " + desc.name);
+    const allowed = {class: ["kind", "name", "parent", "flags", "properties", "functions"], enum: ["kind", "name", "size", "members", "aliases", "flags"], bitfield: ["kind", "name", "size", "bits", "flags"]}[desc.kind];
+    const extra = keys.find(k => !allowed.includes(k));
+    if (extra) throw Error("Unknown descriptor field: " + extra);
+    const existing = types.get(desc.name);
+    if (existing) throw Error(existing.builtin ? "Built-in type: " + desc.name : "Type already registered by " + existing.owner + ": " + desc.name);
+    if (engineEnum(desc.name)) throw Error("Engine type name: " + desc.name);
+    if (localTypes().length >= lim.types) throw Error("Type registry limit reached");
+    // Only an id this same plugin reserved through GetNextId (and has not used yet) is accepted.
+    if (asyncId !== undefined && (!Number.isSafeInteger(asyncId) || reservedIds.get(asyncId) !== ctx || byAsync.has(asyncId))) throw Error("Invalid async id");
+    const norm = desc.kind !== "class" && desc.flags ? {...desc, flags: flagSet(desc.flags, ["isScripted"], {scripted: "isScripted"}, "type flag")} : desc;
+    let rec;
+    if (desc.kind === "enum") rec = enumRec(norm, ctx);
+    else if (desc.kind === "bitfield") rec = bitfieldRec(norm, ctx);
+    else rec = classRec(desc, ctx);
+    types.set(rec.name, rec);
+    rec.asyncId = asyncId ?? nextIdFn();
+    reservedIds.delete(rec.asyncId);
+    byAsync.set(rec.asyncId, rec);
+    rec.order = rec.asyncId;
+    compound.clear();
+    return pub(rec, ctx);
+  }
+  function classRec(desc, ctx) {
+    const flags = flagSet(desc.flags, CLASS_FLAGS, CLASS_SHORT, "class flag");
+    const parent = desc.parent === undefined || desc.parent === null ? null : resolveRef(ctx, desc.parent);
+    if (parent && parent.kind !== "class") throw Error("Parent must be a class");
+    const props = desc.properties ?? [], fns = desc.functions ?? [];
+    if (!Array.isArray(props) || props.length > lim.properties) throw Error("Invalid class properties");
+    if (!Array.isArray(fns)) throw Error("Invalid class functions");
+    const rec = {kind: "class", name: desc.name, rtti: ERTTIType.Class, owner: ctx.owner, ctx, parent, flags: Object.freeze(flags), props: [], funcs: [], staticFuncs: [], listeners: new Set()};
+    // Provisional insertion lets properties refer to the class itself through handles.
+    types.set(rec.name, rec);
+    try {
+      for (const d of props) {
+        const p = propRec(d, rec, ctx);
+        if (findProp(rec, p.name)) throw Error("Duplicate property: " + p.name);
+        if (p.type.kind === "class" && p.type.flags.isAbstract) throw Error("Abstract class cannot be stored by value: " + p.type.name);
+        if (byValueReaches(p.type, rec)) throw Error("Recursive by-value property: " + p.name);
+        rec.props.push(p);
+      }
+      // By-value nesting must fit the value depth limit used by check/Serialize/Unserialize.
+      if (valueDepth(rec) > MAX_VALUE_DEPTH) throw Error("By-value nesting deeper than " + MAX_VALUE_DEPTH + ": " + rec.name);
+      for (const d of fns) addFunction(d, ctx, rec);
+    } catch (e) {
+      types.delete(rec.name);
+      rec.dead = true;
+      compound.clear();
+      throw e;
+    }
+    return rec;
+  }
+  const typeMentions = (t, target) => t === target || (!!t.compound && typeMentions(t.inner, target));
+  function usersOf(target) {
+    const users = new Set();
+    const fnUses = f => [...f.params, ...(f.ret ? [f.ret] : [])].some(p => typeMentions(p.type, target));
+    for (const r of types.values()) {
+      if (r === target || r.kind !== "class") continue;
+      if (r.parent === target || r.props.some(p => typeMentions(p.type, target)) || [...r.funcs, ...r.staticFuncs].some(fnUses)) users.add(r.name);
+    }
+    for (const f of functions.values()) if (fnUses(f)) users.add(f.name);
+    return [...users];
+  }
+  function removeType(rec) {
+    rec.dead = true;
+    if (types.get(rec.name) === rec) types.delete(rec.name);
+    byAsync.delete(rec.asyncId);
+    if (rec.kind === "class") { [...rec.funcs, ...rec.staticFuncs].forEach(f => { f.dead = true; }); rec.listeners.clear(); }
+    compound.clear();
+  }
+  function removeOwned(ctx) {
+    callbacks = callbacks.filter(c => c.ctx !== ctx);
+    for (const [id, owner] of [...reservedIds]) if (owner === ctx) reservedIds.delete(id); // ids are still never reused
+    for (const off of ctx.listeners) off();
+    ctx.listeners.clear();
+    for (const r of types.values()) if (r.kind === "class") for (const f of [...r.funcs, ...r.staticFuncs]) if (f.owner === ctx.owner) removeFunction(f);
+    for (const f of [...functions.values()]) if (f.owner === ctx.owner) removeFunction(f);
+    for (const r of localTypes().filter(r => r.owner === ctx.owner).sort((a, b) => b.order - a.order)) removeType(r);
+    for (const [k, v] of [...nativeToScript]) if (v.owner === ctx.owner) { nativeToScript.delete(k); scriptToNative.delete(v.name); }
+  }
+
+  // ---- script names ---------------------------------------------------------------------------
+  function registerScriptName(ctx, nativeName, scriptName) {
+    if (!validName(nativeName) || !validName(scriptName)) throw Error("Invalid script name mapping");
+    const a = nativeToScript.get(nativeName), b = scriptToNative.get(scriptName);
+    if (a && a.name === scriptName && b && b.name === nativeName) {
+      if (a.owner !== ctx.owner) throw Error("Script name already registered by " + a.owner);
+      return true;
+    }
+    if (a) throw Error("Native name already mapped: " + nativeName + " -> " + a.name);
+    if (b) throw Error("Script name already mapped: " + scriptName + " -> " + b.name);
+    nativeToScript.set(nativeName, {name: scriptName, owner: ctx.owner});
+    scriptToNative.set(scriptName, {name: nativeName, owner: ctx.owner});
+    return true;
+  }
+  // Identity when unmapped: the engine's conversion maps are lookups over nativeToScript/scriptToNative (RTTISystem.hpp).
+  const toScript = n => nativeToScript.get(n)?.name ?? n;
+  const toNative = n => scriptToNative.get(n)?.name ?? n;
+
+  // ---- callbacks ------------------------------------------------------------------------------
+  function runCallback(c) {
+    try {
+      c.ctx.requireActive();
+      const r = c.fn();
+      if (thenable(r)) { Promise.resolve(r).catch(() => {}); throw Error("Async RTTI callback not supported"); }
+      return null;
+    } catch (e) { report(c.ctx, c.phase === "register" ? "RTTIRegister" : "RTTIPostRegister", e); return e; }
+  }
+  function addCallback(ctx, phase, fn) {
+    if (!isFn(fn)) throw Error("Invalid RTTI callback");
+    const c = {ctx, phase, fn};
+    if (sealed) { runCallback(c); return true; } // after seal, callbacks run immediately
+    callbacks.push(c);
+    return true;
+  }
+  function seal() {
+    if (sealed) throw Error("RTTI registry already sealed");
+    sealed = true;
+    const pending = callbacks;
+    callbacks = [];
+    const errors = [];
+    let register = 0, postRegister = 0;
+    for (const phase of ["register", "post"]) for (const c of pending.filter(x => x.phase === phase)) {
+      const e = runCallback(c);
+      if (phase === "register") register++; else postRegister++;
+      if (e) errors.push((c.ctx.owner ?? "?") + ": " + (e?.message ?? String(e)));
+    }
+    return Object.freeze({register, postRegister, errors: Object.freeze(errors)});
+  }
+
+  // ---- reflection dump ------------------------------------------------------------------------
+  // Exact port of the NameSantizer in Dump/Reflection-inl.hpp (INVALID_CHARACTERS / INVALID_KEYWORDS from Reflection.hpp).
+  // upstream std::regex runs on std::string bytes in the C locale: \s there is ASCII whitespace only.
+  const INVALID_CHARACTERS = /-|'|\(|\)|\]|\[|\/|\.|[ \t\n\v\f\r]|:/g;
+  const INVALID_KEYWORDS = /\bregister\b|\bbool\b|\bint\b|\btemplate\b|\bdefault\b|\btrue\b|\bfalse\b|\bsmall\b|\bswitch\b|\bPlane\b/g;
+  function sanitizeInfo(input) {
+    if (typeof input !== "string") throw Error("Invalid name");
+    let modified = new RegExp(INVALID_CHARACTERS.source).test(input) || new RegExp(INVALID_KEYWORDS.source).test(input);
+    let output = input.replace(INVALID_CHARACTERS, "_").replace(INVALID_KEYWORDS, "$&_");
+    if (input.length && /[0-9]/.test(input[0])) { output = "_" + output; modified = true; }
+    return Object.freeze({name: output, modified});
+  }
+  const sanitize = n => sanitizeInfo(n).name;
+  const TS_RESERVED = new Set(["break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with"]);
+  const tsIdent = n => { const s = sanitize(n); return TS_RESERVED.has(s) ? s + "_" : s; };
+  function tsType(rec) {
+    switch (rec.kind) {
+      case "scalar": return rec.name === "Bool" ? "boolean" : typeof rec.def === "number" ? "number" : "string";
+      case "enum": return rec.engine ? (rec.size === 8 ? "string" : "number") : tsIdent(rec.name);
+      case "bitfield": case "class": return tsIdent(rec.name);
+      case "handle": case "sref": return tsType(rec.inner) + " | null";
+      case "ref": return "string";
+      case "array": { const t = tsType(rec.inner); return (t.includes("|") ? "(" + t + ")" : t) + "[]"; }
+    }
+    return "unknown";
+  }
+  const lit = v => typeof v === "string" ? JSON.stringify(v) : String(v);
+  const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  // Distinct source names that sanitize to the same identifier would emit an invalid .d.ts: throw instead.
+  // At top level a class and a global function with the same source name may merge (interface/namespace + function).
+  function identScope(where) {
+    const seen = new Map();
+    return (name, kind = "member") => {
+      const id = tsIdent(name), prev = seen.get(id);
+      if (prev && !(prev.name === name && [prev.kind, kind].sort().join() === "class,function"))
+        throw Error("Dump.ToDTS: name collision in " + where + ": '" + prev.name + "' and '" + name + "' -> " + id);
+      seen.set(id, {name, kind});
+      return id;
+    };
+  }
+  function tsSignature(f, isMethod) {
+    const pid = identScope("parameters of " + f.name);
+    const params = f.params.map(p => pid(p.name) +(p.flags.isOptional ? "?" : "") + ": " + tsType(p.type)).join(", ");
+    const ret = f.ret ? tsType(f.ret.type) : (f.params.some(p => p.flags.isOut) ? "undefined" : "void");
+    const outs = f.params.filter(p => p.flags.isOut).map(p => tsType(p.type));
+    return (isMethod ? "" : "function ") + tsIdent(f.shortName) + "(" + params + "): " + (outs.length ? "[" + [ret, ...outs].join(", ") + "]" : ret) + ";";
+  }
+  function dumpSelection(filter) {
+    if (filter !== undefined && filter !== null && typeof filter !== "function") throw Error("Invalid dump filter");
+    const keep = r => !filter || !!filter(pub(r, SYSTEM));
+    const local = localTypes().filter(keep).sort(byName);
+    return {classes: local.filter(r => r.kind === "class"), enums: local.filter(r => r.kind === "enum"), bitfields: local.filter(r => r.kind === "bitfield"),
+      functions: [...functions.values()].filter(f => !filter || !!filter(fnView(f, SYSTEM))).sort(byName)};
+  }
+  const fnJSON = f => ({name: f.shortName, fullName: f.name, flags: trueFlags(f.flags),
+    params: f.params.map(p => ({name: p.name, type: p.type.name, optional: p.flags.isOptional, out: p.flags.isOut})), returnType: f.ret ? f.ret.type.name : null});
+  function toJSON(filter) {
+    const s = dumpSelection(filter);
+    return {
+      classes: s.classes.map(c => ({name: c.name, parent: c.parent ? c.parent.name : null, flags: trueFlags(c.flags),
+        properties: c.props.map(p => ({name: p.name, type: p.type.name, group: p.group, flags: trueFlags(p.flags)})),
+        functions: [...c.staticFuncs, ...c.funcs].sort((a, b) => a.shortName < b.shortName ? -1 : a.shortName > b.shortName ? 1 : 0).map(fnJSON)})),
+      enums: s.enums.map(e => ({name: e.name, size: e.size, members: e.members.map(m => ({...m})), aliases: e.aliases.map(m => ({...m}))})),
+      bitfields: s.bitfields.map(b => ({name: b.name, size: b.size, bits: b.bitNames.slice(0, b.size * 8), validBits: b.validBits})),
+      functions: s.functions.map(fnJSON)
+    };
+  }
+  function toDTS(filter) {
+    const s = dumpSelection(filter), out = ["// RED4ext-MP local RTTI declarations (Dump.ToDTS). Local registry only; not engine types.", ""];
+    const top = identScope("top-level declarations");
+    for (const e of s.enums) {
+      const n = top(e.name, "enum"), all = [...e.members, ...e.aliases], mid = identScope(e.name);
+      const values = [...new Set(e.members.map(m => lit(m.value)))];
+      out.push("export type " + n + " = " + (values.length ? values.join(" | ") : "never") + ";");
+      out.push("export declare const " + n + ": {" + all.map(m => " readonly " + mid(m.name) + ": " + lit(m.value) + ";").join("") + " };", "");
+    }
+    for (const b of s.bitfields) {
+      const n = top(b.name, "bitfield"), mid = identScope(b.name);
+      out.push("export type " + n + " = " + (b.size === 8 ? "string" : "number") + ";");
+      out.push("export declare const " + n + ": {" + b.bitNames.map((x, i) => x === null ? "" : " readonly " + mid(x) + ": " + lit(canonInt(1n << BigInt(i), b.size, "bitfield")) + ";").join("") + " };", "");
+    }
+    const byShort = (a, b) => a.shortName < b.shortName ? -1 : a.shortName > b.shortName ? 1 : 0;
+    for (const c of s.classes) {
+      const mid = identScope(c.name), sid = identScope(c.name + " (static)");
+      out.push("export interface " + top(c.name, "class") + (c.parent ? " extends " + tsIdent(c.parent.name) : "") + " {");
+      for (const p of c.props) out.push("  " + mid(p.name) + ": " + tsType(p.type) + ";");
+      for (const f of [...c.funcs].sort(byShort)) { mid(f.shortName); out.push("  " + tsSignature(f, true)); }
+      out.push("}");
+      if (c.staticFuncs.length) {
+        out.push("export declare namespace " + tsIdent(c.name) + " {");
+        for (const f of [...c.staticFuncs].sort(byShort)) { sid(f.shortName); out.push("  " + tsSignature(f, false)); }
+        out.push("}");
+      }
+      out.push("");
+    }
+    for (const f of s.functions) { top(f.name, "function"); out.push("export declare " + tsSignature({...f, shortName: f.name}, false)); }
+    return out.join("\n").replace(/\n+$/, "") + "\n";
+  }
+  const Dump = Object.freeze({ToJSON: toJSON, ToDTS: toDTS, SanitizeName: sanitize, SanitizeNameInfo: sanitizeInfo});
+
+  // ---- facades --------------------------------------------------------------------------------
+  function reads(ctx) {
+    const listOf = (kind, filter, scriptedOnly) => {
+      if (filter !== undefined && filter !== null && typeof filter !== "function") throw Error("Invalid filter");
+      return localTypes().filter(r => r.kind === kind && (!scriptedOnly || r.flags.isScripted)).sort((a, b) => a.order - b.order)
+        .map(r => pub(r, ctx)).filter(t => !filter || !!filter(t));
+    };
+    const opts = (a, b) => typeof a === "function" || a === undefined || a === null ? {filter: a ?? null, scriptedOnly: !!b} : (record(a, "options"), {filter: a.filter ?? null, scriptedOnly: !!a.scriptedOnly, includeEngine: !!a.includeEngine});
+    const asClass = x => { const r = typeof x === "string" ? types.get(x) : recOf.get(x); return r && r.kind === "class" && !r.dead ? r : null; };
+    const getEnum = n => { const r = lookupType(n); return r && r.kind === "enum" ? r.pub : null; };
+    const getClass = n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "class" ? classView(r, ctx) : null; };
+    return {
+      ERTTIType,
+      GetType: n => { const r = lookupType(n); return r ? pub(r, ctx) : null; },
+      GetTypeByAsyncId: id => { const r = byAsync.get(id); return r ? pub(r, ctx) : null; },
+      GetClass: getClass,
+      GetClassByScriptName: n => typeof n === "string" ? getClass(toNative(n)) : null,
+      GetEnum: getEnum,
+      GetEnumByScriptName: n => typeof n === "string" ? getEnum(toNative(n)) : null,
+      GetBitfield: n => { const r = typeof n === "string" ? types.get(n) : null; return r && r.kind === "bitfield" ? r.pub : null; },
+      GetFunction: n => { const f = typeof n === "string" ? functions.get(n) : null; return f ? fnView(f, ctx) : null; },
+      GetFunctionByHash: h => {
+        if (!hashFn) throw Error("CName hashing unavailable");
+        const key = canonU64(h);
+        if (key === null) return null;
+        for (const f of functions.values()) { f.hash ??= hashOf(f.name); if (f.hash === key) return fnView(f, ctx); }
+        return null;
+      },
+      GetNativeTypes: filter => {
+        if (filter !== undefined && filter !== null && typeof filter !== "function") throw Error("Invalid filter");
+        return [...types.values()].sort((a, b) => a.asyncId - b.asyncId).map(r => pub(r, ctx)).filter(t => !filter || !!filter(t));
+      },
+      GetClasses: (base = null, filter = null, includeAbstract = false) => {
+        const b = base === null || base === undefined ? null : asClass(base);
+        if (base !== null && base !== undefined && !b) return [];
+        return listOf("class", filter, false).filter(v => { const r = recOf.get(v); return (!b || isA(r, b)) && (includeAbstract || !r.flags.isAbstract); });
+      },
+      GetDerivedClasses: base => { const b = asClass(base); return b ? listOf("class").filter(v => { const r = recOf.get(v); return r !== b && isA(r, b); }) : []; },
+      GetEnums: (a, b) => {
+        const o = opts(a, b), list = listOf("enum", o.filter, o.scriptedOnly);
+        if (!o.includeEngine || o.scriptedOnly || !engineEnums) return list;
+        let names = [];
+        try { const src = typeof engineEnums.names === "function" ? engineEnums.names() : typeof engineEnums.list === "function" ? engineEnums.list() : [...engineCache.keys()]; names = Array.isArray(src) ? src.map(x => typeof x === "string" ? x : x?.name) : []; } catch (_) { names = [...engineCache.keys()]; }
+        const engine = [...new Set(names)].filter(n => typeof n === "string" && !types.has(n)).sort().map(engineEnum).filter(Boolean).map(r => r.pub);
+        return [...list, ...engine.filter(t => !o.filter || !!o.filter(t))];
+      },
+      GetBitfields: (a, b) => { const o = opts(a, b); return listOf("bitfield", o.filter, o.scriptedOnly); },
+      GetGlobalFunctions: filter => [...functions.values()].map(f => fnView(f, ctx)).filter(v => !filter || !!filter(v)),
+      GetClassFunctions: cls => {
+        const one = cls === undefined || cls === null ? null : asClass(cls);
+        if (cls !== undefined && cls !== null && !one) return [];
+        return localTypes().filter(r => r.kind === "class" && (!one || r === one)).sort((a, b) => a.order - b.order).flatMap(r => [...r.staticFuncs, ...r.funcs]).map(f => fnView(f, ctx));
+      },
+      ConvertNativeToScriptName: n => typeof n === "string" ? toScript(n) : n,
+      ConvertScriptToNativeName: n => typeof n === "string" ? toNative(n) : n,
+      Dump
+    };
+  }
+  const system = (() => { let api; api = Object.freeze({...reads(SYSTEM), scope: "mp-local", Get: () => api}); return api; })();
+  function forPlugin(entry, requireActive, options = {}) {
+    if (!entry || !entry.info || typeof entry.info.id !== "string" || !Array.isArray(entry.cleanups) || typeof requireActive !== "function") throw Error("Invalid plugin entry");
+    if (options.report !== undefined && typeof options.report !== "function") throw Error("Invalid report hook");
+    const deps = Array.isArray(entry.info.dependencies) ? entry.info.dependencies.map(d => typeof d === "string" ? d : d?.id).filter(Boolean) : [];
+    const ctx = {owner: entry.info.id, entry, requireActive, report: options.report ?? null, deps, listeners: new Set()};
+    entry.cleanups.push(() => removeOwned(ctx));
+    const active = fn => (...args) => { requireActive(); return fn(...args); };
+    const r = reads(ctx), wrapped = {};
+    for (const [k, v] of Object.entries(r)) wrapped[k] = typeof v === "function" ? active(v) : v;
+    const registrator = Object.freeze({
+      GetNextId: active(() => {
+        if (reservedIds.size >= lim.types * 4) throw Error("Async id reservation limit reached");
+        const id = nextIdFn();
+        reservedIds.set(id, ctx);
+        return id;
+      }),
+      Add: active((registerFn, postRegisterFn) => {
+        if (registerFn == null && postRegisterFn == null) throw Error("Invalid RTTI callback");
+        if (registerFn != null && !isFn(registerFn) || postRegisterFn != null && !isFn(postRegisterFn)) throw Error("Invalid RTTI callback");
+        if (registerFn != null) addCallback(ctx, "register", registerFn);
+        if (postRegisterFn != null) addCallback(ctx, "post", postRegisterFn);
+        return true;
+      })
+    });
+    let api;
+    api = Object.freeze({
+      ...wrapped, scope: "mp-local", Get: () => api, RTTIRegistrator: registrator,
+      GetNextId: registrator.GetNextId,
+      RegisterType: active((desc, asyncId) => registerType(ctx, desc, asyncId)),
+      UnregisterType: active(type => {
+        const rec = typeof type === "string" ? types.get(type) : recOf.get(type);
+        if (!rec || rec.builtin || rec.engine || rec.compound || rec.dead) throw Error("Unknown local type");
+        if (rec.owner !== ctx.owner) throw Error("Type owned by " + rec.owner);
+        const users = usersOf(rec);
+        if (users.length) throw Error("Type in use by " + users.join(", "));
+        removeType(rec);
+        return true;
+      }),
+      RegisterFunction: active(desc => fnView(addFunction(desc, ctx, null), ctx)),
+      UnregisterFunction: active(fn => {
+        const f = typeof fn === "string" ? functions.get(fn) : [...functions.values()].find(x => x.views?.get(ctx) === fn || x.views?.get(SYSTEM) === fn);
+        if (!f) throw Error("Unknown local function");
+        if (f.owner !== ctx.owner) throw Error("Function owned by " + f.owner);
+        removeFunction(f);
+        return true;
+      }),
+      AddRegisterCallback: active(fn => addCallback(ctx, "register", fn)),
+      AddPostRegisterCallback: active(fn => addCallback(ctx, "post", fn)),
+      RegisterScriptName: active((nativeName, scriptName) => registerScriptName(ctx, nativeName, scriptName)),
+      // TTypedClass equivalent: schema-backed class with typed methods.
+      DefineClass: active((name, spec = {}) => {
+        const keys = record(spec, "class spec");
+        const bad = keys.find(k => !["parent", "properties", "methods", "flags"].includes(k));
+        if (bad) throw Error("Unknown class spec field: " + bad);
+        const properties = spec.properties === undefined ? [] : record(spec.properties, "properties").map(k => ({name: k, type: spec.properties[k]}));
+        const functionsList = spec.methods === undefined ? [] : record(spec.methods, "methods").map(k => {
+          const m = spec.methods[k];
+          if (!m || typeof m !== "object") throw Error("Invalid method: " + k);
+          const params = (m.params ?? []).map((p, i) => typeof p === "string" ? {name: "arg" + i, type: p} : p);
+          return {name: k, params, returnType: m.returnType ?? null, impl: m.impl, flags: m.static ? {isStatic: true} : undefined};
+        });
+        return registerType(ctx, {kind: "class", name, parent: spec.parent, flags: spec.flags ?? {isNative: true}, properties, functions: functionsList});
+      })
+    });
+    return api;
+  }
+  function counts() {
+    const local = localTypes();
+    let classFunctions = 0;
+    for (const r of local) if (r.kind === "class") classFunctions += r.funcs.length + r.staticFuncs.length;
+    return Object.freeze({builtins: BUILTIN_COUNT, types: local.length, classes: local.filter(r => r.kind === "class").length,
+      enums: local.filter(r => r.kind === "enum").length, bitfields: local.filter(r => r.kind === "bitfield").length,
+      functions: functions.size, classFunctions, scriptNames: nativeToScript.size, pendingCallbacks: callbacks.length, sealed, nextId});
+  }
+  function clear() {
+    for (const r of localTypes()) removeType(r);
+    for (const f of [...functions.values()]) removeFunction(f);
+    nativeToScript.clear(); scriptToNative.clear(); compound.clear(); engineCache.clear(); reservedIds.clear();
+    callbacks = []; sealed = false;
+  }
+  return Object.freeze({system, forPlugin, seal, counts, clear, ERTTIType});
+}
+
+// Loader configuration: port of RED4ext src/dll/Config.cpp (version 0 schema) parsed from a TOML subset.
+// Upstream reads <game>/red4ext/config.ini (TOML); RED4ext-MP reads data/red4ext_mp/config.toml on the server only.
+// client-entry.js loads no config file (no file is packaged for the client): the client uses defaults().
+function createLoaderConfig() {
+  const maxInputBytes = 65536, maxKeys = 512, maxStringChars = 4096, maxArrayItems = 256;
+  const latestVersion = 0;
+  // spdlog::level::from_str accepts the canonical names plus "warn" and "err".
+  const levelNames = ["trace", "debug", "info", "warning", "error", "critical", "off"];
+  const levelAliases = {warn: "warning", err: "error"};
+  const canonicalLevel = v => typeof v !== "string" ? null : levelNames.includes(v) ? v : (Object.prototype.hasOwnProperty.call(levelAliases, v) ? levelAliases[v] : null);
+  const validPluginId = v => typeof v === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(v);
+  const utf8Length = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 0x80 ? 1 : c < 0x800 ? 2 : (c >= 0xd800 && c < 0xdc00) ? (i++, 4) : 3; } return n; };
+  const table = () => Object.create(null);
+  const isTable = v => v !== null && typeof v === "object" && !Array.isArray(v);
+
+  function parseToml(text) {
+    if (typeof text !== "string") throw Error("config.toml:0: input must be a string");
+    if (utf8Length(text) > maxInputBytes) throw Error("config.toml:0: file exceeds " + maxInputBytes + " bytes");
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    const root = table();
+    let pos = 0, line = 1, current = root, keys = 0;
+    const fail = message => { throw Error("config.toml:" + line + ": " + message); };
+    const peek = (o = 0) => text[pos + o];
+    const eof = () => pos >= text.length;
+    const skipSpaces = () => { while (peek() === " " || peek() === "\t") pos++; };
+    const skipComment = () => {
+      if (peek() !== "#") return;
+      while (!eof() && peek() !== "\n") { const c = text.charCodeAt(pos); if ((c < 0x20 && c !== 9 && c !== 13) || c === 0x7f) fail("control character in comment"); pos++; }
+    };
+    const newline = () => {
+      if (peek() === "\r" && peek(1) === "\n") pos++;
+      else if (peek() === "\r") fail("bare carriage return");
+      if (peek() !== "\n") fail("expected end of line");
+      pos++; line++;
+    };
+    const endOfLine = () => { skipSpaces(); skipComment(); if (!eof()) newline(); };
+    function basicString() {
+      if (text.startsWith('"""', pos)) fail("multi-line strings are not supported");
+      pos++; let out = "";
+      for (;;) {
+        if (eof() || peek() === "\n" || peek() === "\r") fail("unterminated string");
+        const ch = text[pos++];
+        if (ch === '"') break;
+        if (ch === "\\") {
+          const e = text[pos++];
+          const simple = {b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\"};
+          if (Object.prototype.hasOwnProperty.call(simple, e)) out += simple[e];
+          else if (e === "u" || e === "U") {
+            const len = e === "u" ? 4 : 8, hex = text.slice(pos, pos + len);
+            if (!new RegExp("^[0-9A-Fa-f]{" + len + "}$").test(hex)) fail("invalid unicode escape");
+            const cp = parseInt(hex, 16);
+            if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) fail("invalid unicode scalar value");
+            out += String.fromCodePoint(cp); pos += len;
+          } else fail("invalid escape sequence \\" + (e === undefined ? "" : e));
+        } else {
+          const c = ch.charCodeAt(0);
+          if ((c < 0x20 && c !== 9) || c === 0x7f) fail("control character in string");
+          out += ch;
+        }
+        if (out.length > maxStringChars) fail("string too long");
+      }
+      return out;
+    }
+    function literalString() {
+      if (text.startsWith("'''", pos)) fail("multi-line strings are not supported");
+      const end = text.indexOf("'", pos + 1), nl = text.indexOf("\n", pos + 1);
+      if (end < 0 || (nl >= 0 && nl < end)) fail("unterminated string");
+      const out = text.slice(pos + 1, end);
+      if (/[\u0000-\u0008\u000a-\u001f\u007f]/.test(out)) fail("control character in string");
+      if (out.length > maxStringChars) fail("string too long");
+      pos = end + 1; return out;
+    }
+    function key() {
+      skipSpaces();
+      const parts = [];
+      for (;;) {
+        let part;
+        if (peek() === '"') part = basicString();
+        else if (peek() === "'") part = literalString();
+        else {
+          const m = /^[A-Za-z0-9_-]+/.exec(text.slice(pos, pos + 128));
+          if (!m) fail("expected a key");
+          part = m[0]; pos += part.length;
+        }
+        if (part.length > 128) fail("key too long");
+        parts.push(part); skipSpaces();
+        if (peek() !== ".") return parts;
+        pos++; skipSpaces();
+      }
+    }
+    function scalar() {
+      const c = peek();
+      if (c === '"') return basicString();
+      if (c === "'") return literalString();
+      if (c === "{") fail("inline tables are not supported");
+      if (c === "[") return array();
+      const m = /^[^\s,\]#]+/.exec(text.slice(pos, pos + 64));
+      if (!m) fail("expected a value");
+      const word = m[0];
+      if (word === "true" || word === "false") { pos += word.length; return word === "true"; }
+      if (/^[+-]?(0|[1-9](_?[0-9])*)$/.test(word)) {
+        const n = Number(word.replace(/_/g, ""));
+        if (!Number.isSafeInteger(n)) fail("integer out of range");
+        pos += word.length; return Object.is(n, -0) ? 0 : n;
+      }
+      if (/^[+-]?0[xob]/.test(word)) fail("hexadecimal, octal and binary integers are not supported");
+      if (/^[+-]?[0-9_]+$/.test(word)) fail("invalid integer '" + word.slice(0, 32) + "'");
+      if (/^[+-]?(\d|inf|nan)/.test(word)) fail("floats and dates are not supported");
+      fail("invalid value '" + word.slice(0, 32) + "'");
+    }
+    function arrayGap() {
+      for (;;) {
+        skipSpaces();
+        if (peek() === "#") skipComment();
+        if (peek() === "\n" || peek() === "\r") { newline(); continue; }
+        return;
+      }
+    }
+    function array() {
+      pos++; const out = [];
+      for (;;) {
+        arrayGap();
+        if (eof()) fail("unterminated array");
+        if (peek() === "]") { pos++; return out; }
+        if (peek() === "[") fail("nested arrays are not supported");
+        const v = scalar();
+        if (out.length >= maxArrayItems) fail("array too long");
+        out.push(v);
+        arrayGap();
+        if (peek() === ",") { pos++; continue; }
+        if (peek() === "]") { pos++; return out; }
+        fail("expected ',' or ']' in array");
+      }
+    }
+    // TOML 1.0 "define a table only once": every table remembers how it was created.
+    // header = [a.b] explicitly; implicit = parent created by a header; dotted = created by a dotted key.
+    // A header may not re-open a header or dotted table; a dotted key may not extend a header/implicit table.
+    const kinds = new Map([[root, "root"]]);
+    function header(parts) {
+      let t = root;
+      parts.forEach((p, i) => {
+        const lastPart = i === parts.length - 1;
+        if (!(p in t)) { t[p] = table(); kinds.set(t[p], lastPart ? "header" : "implicit"); }
+        else if (!isTable(t[p])) fail("key '" + p + "' is not a table");
+        else if (lastPart) {
+          const k = kinds.get(t[p]);
+          if (k === "header") fail("table [" + parts.join(".") + "] defined twice");
+          if (k === "dotted") fail("table [" + parts.join(".") + "] was already defined by dotted keys");
+          kinds.set(t[p], "header");
+        }
+        t = t[p];
+      });
+      return t;
+    }
+    function dotted(parts, from) {
+      let t = from;
+      for (const p of parts) {
+        if (!(p in t)) { t[p] = table(); kinds.set(t[p], "dotted"); }
+        else if (!isTable(t[p])) fail("key '" + p + "' is not a table");
+        else if (kinds.get(t[p]) !== "dotted") fail("dotted key '" + parts.join(".") + "' extends a table defined by a header");
+        t = t[p];
+      }
+      return t;
+    }
+    while (!eof()) {
+      skipSpaces();
+      if (peek() === "#" || peek() === "\n" || peek() === "\r" || eof()) { endOfLine(); continue; }
+      if (peek() === "[") {
+        if (peek(1) === "[") fail("arrays of tables are not supported");
+        pos++;
+        const parts = key();
+        if (peek() !== "]") fail("expected ']' after table name");
+        pos++;
+        current = header(parts);
+        if (++keys > maxKeys) fail("too many keys (limit " + maxKeys + ")");
+        endOfLine(); continue;
+      }
+      const parts = key();
+      if (peek() !== "=") fail("expected '=' after key");
+      pos++; skipSpaces();
+      if (eof() || peek() === "\n" || peek() === "\r" || peek() === "#") fail("missing value");
+      const value = scalar();
+      const target = dotted(parts.slice(0, -1), current), last = parts[parts.length - 1];
+      if (last in target) fail("duplicate key '" + parts.join(".") + "'");
+      if (++keys > maxKeys) fail("too many keys (limit " + maxKeys + ")");
+      target[last] = value;
+      endOfLine();
+    }
+    return root;
+  }
+
+  function freezeConfig(c) {
+    return Object.freeze({version: c.version,
+      logging: Object.freeze({...c.logging}),
+      plugins: Object.freeze({enabled: c.plugins.enabled, ignored: Object.freeze([...c.plugins.ignored])}),
+      dev: Object.freeze({...c.dev})});
+  }
+  // Defaults from Config.hpp: level=info, flushOn=info, maxFiles=5, maxFileSize=10 (MB), enabled=true, console=false.
+  const defaults = () => freezeConfig({version: latestVersion,
+    logging: {level: "info", flush_on: "info", max_files: 5, max_file_size: 10},
+    plugins: {enabled: true, ignored: []},
+    dev: {console: false, wait_for_debugger: false}});
+
+  const schema = {logging: ["level", "flush_on", "max_files", "max_file_size"], plugins: ["enabled", "ignored"], dev: ["console", "wait_for_debugger"]};
+
+  function validate(obj, warn) {
+    const say = typeof warn === "function" ? m => { try { warn(m); } catch (_) {} } : () => {};
+    const base = defaults();
+    const out = {version: base.version, logging: {...base.logging}, plugins: {enabled: base.plugins.enabled, ignored: []}, dev: {...base.dev}};
+    if (!isTable(obj)) { say("config.toml: conținut invalid; se folosesc valorile implicite"); return freezeConfig(out); }
+    // Upstream refuses a file without version or with an unsupported version (message box and exit).
+    // A resource cannot terminate the host, so the whole file is ignored and defaults are used.
+    if (!("version" in obj)) { say("config.toml: lipsește cheia 'version'; fișierul este ignorat și se folosesc valorile implicite"); return freezeConfig(out); }
+    if (!Number.isSafeInteger(obj.version) || obj.version < 0 || obj.version !== latestVersion) {
+      say("config.toml: versiunea '" + String(obj.version) + "' nu este suportată (min 0, max " + latestVersion + "); se folosesc valorile implicite");
+      return freezeConfig(out);
+    }
+    for (const k of Object.keys(obj)) {
+      if (k === "version") continue;
+      if (!Object.prototype.hasOwnProperty.call(schema, k)) { say("config.toml: cheie necunoscută '" + k + "' ignorată"); continue; }
+      if (!isTable(obj[k])) { say("config.toml: '" + k + "' trebuie să fie un tabel; se folosesc valorile implicite"); continue; }
+      for (const sub of Object.keys(obj[k])) if (!schema[k].includes(sub)) say("config.toml: cheie necunoscută '" + k + "." + sub + "' ignorată");
+    }
+    const get = (t, k) => isTable(obj[t]) && k in obj[t] ? {has: true, value: obj[t][k]} : {has: false};
+    const reject = (name, value, why) => say("config.toml: valoare invalidă pentru '" + name + "' (" + JSON.stringify(value) + "): " + why + "; se păstrează valoarea implicită");
+    const bool = (t, k, target) => { const r = get(t, k); if (!r.has) return; if (typeof r.value === "boolean") target[k] = r.value; else reject(t + "." + k, r.value, "se așteaptă boolean"); };
+    let r = get("logging", "level");
+    // Upstream: empty -> unchanged; unknown name parses as "off" and is rejected unless literally "off".
+    if (r.has && r.value !== "") { const lv = canonicalLevel(r.value); if (lv) out.logging.level = lv; else reject("logging.level", r.value, "nivel necunoscut (trace, debug, info, warn/warning, err/error, critical, off)"); }
+    r = get("logging", "flush_on");
+    if (r.has && r.value !== "") { const lv = canonicalLevel(r.value); if (lv && lv !== "off") out.logging.flush_on = lv; else reject("logging.flush_on", r.value, lv === "off" ? "golirea nu poate fi dezactivată" : "nivel necunoscut"); }
+    for (const [k, max] of [["max_files", 10000], ["max_file_size", 4096]]) {
+      r = get("logging", k);
+      if (!r.has) continue;
+      if (Number.isSafeInteger(r.value) && r.value >= 1 && r.value <= max) out.logging[k] = r.value;
+      else reject("logging." + k, r.value, "se așteaptă un întreg între 1 și " + max);
+    }
+    bool("plugins", "enabled", out.plugins);
+    r = get("plugins", "ignored");
+    if (r.has) {
+      if (!Array.isArray(r.value)) reject("plugins.ignored", r.value, "se așteaptă o listă de ID-uri");
+      else for (const id of r.value) {
+        if (!validPluginId(id)) say("config.toml: ID de plugin invalid în 'plugins.ignored': " + JSON.stringify(id) + " (ignorat)");
+        else if (!out.plugins.ignored.includes(id)) out.plugins.ignored.push(id);
+      }
+    }
+    bool("dev", "console", out.dev);
+    bool("dev", "wait_for_debugger", out.dev);
+    return freezeConfig(out);
+  }
+
+  const quote = s => { let o = ""; for (const ch of JSON.stringify(String(s))) { const c = ch.codePointAt(0); o += (c >= 0x7f && c <= 0x9f) || c === 0x2028 || c === 0x2029 ? "\\u" + c.toString(16).padStart(4, "0") : ch; } return o; };
+  // Same table/key order as Config::Save; spdlog writes level names via to_string_view ("warning", "error").
+  function serialize(cfg) {
+    const c = validate(JSON.parse(JSON.stringify(cfg)), null);
+    return ["# Configurația RED4ext-MP. Vezi documentația proiectului (configurarea loaderului) pentru toate opțiunile.",
+      "version = " + c.version, "",
+      "[logging]", "level = " + quote(c.logging.level), "flush_on = " + quote(c.logging.flush_on),
+      "max_files = " + c.logging.max_files, "max_file_size = " + c.logging.max_file_size, "",
+      "[plugins]", "enabled = " + c.plugins.enabled, "ignored = [" + c.plugins.ignored.map(quote).join(", ") + "]", "",
+      "[dev]", "console = " + c.dev.console, "wait_for_debugger = " + c.dev.wait_for_debugger, ""].join("\n");
+  }
+
+  function load({read, write = null, warn = null} = {}) {
+    const say = typeof warn === "function" ? m => { try { warn(m); } catch (_) {} } : () => {};
+    if (typeof read !== "function") throw Error("Config reader required");
+    let text;
+    try { text = read(); }
+    catch (e) { say("config.toml: citirea a eșuat (" + (e && e.message || String(e)) + "); se folosesc valorile implicite"); return defaults(); }
+    if (text === undefined || text === null) {
+      // Config::Config saves the default file when it does not exist.
+      if (typeof write === "function") {
+        try { write(serialize(defaults())); }
+        catch (e) { say("config.toml: salvarea fișierului implicit a eșuat (" + (e && e.message || String(e)) + ")"); }
+      }
+      return defaults();
+    }
+    let parsed;
+    try { parsed = parseToml(text); }
+    catch (e) { say(e.message + "; se folosesc valorile implicite"); return defaults(); }
+    return validate(parsed, say);
+  }
+
+  // Equivalent of the "Using the following configuration:" lines in App.cpp.
+  function describe(cfg) {
+    const c = validate(JSON.parse(JSON.stringify(cfg)), null);
+    return Object.freeze(["Using the following configuration:", "  version: " + c.version, "  dev.console: " + c.dev.console,
+      "  logging.level: " + c.logging.level, "  logging.flush_on: " + c.logging.flush_on,
+      "  logging.max_files: " + c.logging.max_files, "  logging.max_file_size: " + c.logging.max_file_size + " MB",
+      "  plugins.enabled: " + c.plugins.enabled,
+      "  plugins.ignored: " + (c.plugins.ignored.length ? "[ " + c.plugins.ignored.join(", ") + " ]" : "[]")]);
+  }
+
+  return Object.freeze({parseToml, defaults, validate, load, serialize, describe, levelNames: Object.freeze([...levelNames]), canonicalLevel});
+}
+
+const RED4EXT_MP_LOADER_LOG_STEM = "red4ext_mp.loader";
+// Upstream Paths.cpp resolves <game>/red4ext/{logs,config.ini}. CyberMP has no game install path:
+// the server uses a data directory (injected node path module). The client branch returns virtual names only
+// (used by createPluginLogs for console-only sinks); the shipped client-entry.js reads and writes no file.
+function createLoaderPaths({side, path = null, root = "data/red4ext_mp", resourceName = null} = {}) {
+  if (side !== "server" && side !== "client") throw Error("Invalid side");
+  const validId = v => typeof v === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(v);
+  const validStamp = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/.test(v);
+  // The loader stem contains '.', which no plugin id can, so a plugin named "red4ext_mp" never shares
+  // (or, on case-insensitive file systems, case-folds onto) the loader's log file.
+  const fileName = (id, stamp, loader = false) => {
+    if (loader ? id !== RED4EXT_MP_LOADER_LOG_STEM : !validId(id)) throw Error("Invalid log id");
+    if (!validStamp(stamp)) throw Error("Invalid log timestamp");
+    return id + "-" + stamp + ".log";
+  };
+  if (side === "server") {
+    if (!path || typeof path.join !== "function" || typeof path.resolve !== "function") throw Error("Server paths require the path module");
+    if (typeof root !== "string" || !root) throw Error("Invalid root directory");
+    const base = path.resolve(root), logs = path.join(base, "logs");
+    return Object.freeze({side, root: base, logs, crash: path.join(base, "crash"), config: path.join(base, "config.toml"),
+      pluginLog: (id, stamp) => path.join(logs, fileName(id, stamp)),
+      loaderLog: stamp => path.join(logs, fileName(RED4EXT_MP_LOADER_LOG_STEM, stamp, true))});
+  }
+  if (resourceName !== null && (typeof resourceName !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(resourceName))) throw Error("Invalid resource name");
+  // Client: virtual names only; there is no documented client filesystem for logs or crash reports.
+  return Object.freeze({side, root: resourceName, logs: null, crash: null, config: "config.toml",
+    pluginLog: (id, stamp) => fileName(id, stamp), loaderLog: stamp => fileName(RED4EXT_MP_LOADER_LOG_STEM, stamp, true)});
+}
+
+// Per-plugin log sinks: port of RED4ext LoggerSystem (lazy logger per plugin, RotateLogs) and
+// Utils::CreateLogger (rotating_file_sink_mt(file, max_file_size MB, max_files, rotate_on_open=true),
+// level and flush_on from config, pattern "[%Y-%m-%d %H:%M:%S.%e] [%^%-8l%$] [%6t] [%n] %v").
+// Files are server-only through injected fs/path; the client has no documented filesystem and logs to console.
+// Requires src/loader-config.js (RED4EXT_MP_LOADER_LOG_STEM) earlier in the same bundle.
+const RED4EXT_MP_LOG_LEVELS = Object.freeze(["trace", "debug", "info", "warn", "error", "critical", "off"]);
+function red4extLogLevelIndex(name) {
+  // Accepts sink names (warn) and spdlog names (warning, err) as spdlog::level::from_str does.
+  const n = name === "warning" ? "warn" : name === "err" ? "error" : name;
+  const i = typeof n === "string" ? RED4EXT_MP_LOG_LEVELS.indexOf(n) : -1;
+  return i;
+}
+
+function createPluginLogs({side, config, console: out, fs = null, path = null, paths, now = () => Date.now()} = {}) {
+  if (side !== "server" && side !== "client") throw Error("Invalid side");
+  if (!out || typeof out !== "object") throw Error("Console required");
+  if (!config || !config.logging) throw Error("Config required");
+  if (typeof now !== "function") throw Error("Invalid clock");
+  const fileNames = ["trace", "debug", "info", "warning", "error", "critical", "off"]; // spdlog level_string_views
+  const maxLineChars = 8192, maxBufferBytes = 65536;
+  const useFiles = side === "server" && !!fs && !!path && !!paths && typeof paths.logs === "string";
+  let level = red4extLogLevelIndex(config.logging.level);
+  if (level < 0) throw Error("Invalid log level: " + config.logging.level);
+  let flushOn = red4extLogLevelIndex(config.logging.flush_on);
+  if (flushOn < 0 || flushOn === 6) flushOn = 2;
+  const maxFiles = Number.isSafeInteger(config.logging.max_files) && config.logging.max_files >= 1 ? config.logging.max_files : 5;
+  const maxBytes = (Number.isSafeInteger(config.logging.max_file_size) && config.logging.max_file_size >= 1 ? config.logging.max_file_size : 10) * 1024 * 1024;
+  const counters = Object.fromEntries(RED4EXT_MP_LOG_LEVELS.slice(0, 6).map(l => [l, 0]));
+  let dropped = 0, fileErrors = 0, closed = false, dirReady = false;
+  const sinks = new Map();
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  // Utils::FormatCurrentTimestamp uses local time: YYYY-MM-DD-HH-MM-SS.
+  const stampOf = t => { const d = new Date(t); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "-" + pad(d.getHours()) + "-" + pad(d.getMinutes()) + "-" + pad(d.getSeconds()); };
+  const lineTime = t => { const d = new Date(t); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) + "." + pad(d.getMilliseconds(), 3); };
+  const utf8Length = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 0x80 ? 1 : c < 0x800 ? 2 : (c >= 0xd800 && c < 0xdc00) ? (i++, 4) : 3; } return n; };
+  const sanitize = text => { let s = String(text).replace(/\r/g, ""); if (s.length > maxLineChars) s = s.slice(0, maxLineChars); return s; };
+  // One record per file line: a message cannot start a line that looks like another plugin's or the loader's entry
+  // (plugins often log player text). Line breaks are escaped in the file only; the console keeps the raw text.
+  const fileLine = s => s.replace(/\n/g, "\\n").replace(/[\u000b\u000c\u0085\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const exists = file => { try { fs.lstatSync(file); return true; } catch (e) { if (e && e.code === "ENOENT") return false; throw e; } };
+  // spdlog rotating_file_sink::calc_filename: "name.log" -> "name.<i>.log".
+  const rotated = (file, i) => i === 0 ? file : file.replace(/\.log$/, "." + i + ".log");
+
+  function makeSink(id, stem, isLoader) {
+    const prefix = "[RED4ext-MP/" + side + "/" + id + "] ";
+    let file = null, size = 0, buffer = [], bufferBytes = 0, disabled = !useFiles;
+    function fail(error) {
+      if (disabled) return;
+      disabled = true; buffer = []; bufferBytes = 0; fileErrors++;
+      // spdlog error handler equivalent: report once, keep console output.
+      try { out.error(prefix + "Ieșirea în fișierul de log a fost dezactivată: " + (error && error.message || String(error))); } catch (_) {}
+    }
+    function open() {
+      if (!dirReady) { fs.mkdirSync(paths.logs, {recursive: true, mode: 0o700}); dirReady = true; }
+      file = isLoader ? paths.loaderLog(stampOf(now())) : paths.pluginLog(stem, stampOf(now()));
+      if (path.dirname(path.resolve(file)) !== path.resolve(paths.logs)) throw Error("Log file outside logs directory");
+      size = 0;
+      if (exists(file)) {
+        const st = fs.lstatSync(file);
+        if (!st.isFile()) throw Error("Log path is not a regular file");
+        size = st.size;
+        if (size > 0) { rotate(); size = 0; } // rotate_on_open = true
+      }
+    }
+    function rotate() {
+      // rotating_file_sink::rotate_: shift name.(i-1) -> name.i for i = max_files..1, oldest is replaced.
+      for (let i = maxFiles; i > 0; i--) {
+        const src = rotated(file, i - 1);
+        if (!exists(src)) continue;
+        const target = rotated(file, i);
+        try { fs.renameSync(src, target); }
+        catch (e) { throw Error("rotating_file_sink: failed renaming " + src + " to " + target + ": " + (e && e.message || e)); }
+      }
+    }
+    function flush() {
+      if (disabled || !buffer.length) return;
+      const data = buffer.join(""); buffer = []; bufferBytes = 0;
+      try { fs.appendFileSync(file, data, {encoding: "utf8", mode: 0o600}); } catch (e) { fail(e); }
+    }
+    function writeFile(lv, text, t) {
+      if (disabled) return;
+      try {
+        if (file === null) open();
+        // Upstream names the loader logger "RED4ext"; uppercase can never be a plugin id.
+        const formatted = "[" + lineTime(t) + "] [" + fileNames[lv].padEnd(8) + "] [" + (isLoader ? "RED4ext-MP" : id) + "] " + fileLine(text) + "\n";
+        const bytes = utf8Length(formatted);
+        if (size + bytes > maxBytes) {
+          flush(); if (disabled) return;
+          if (exists(file) && fs.lstatSync(file).size > 0) { rotate(); size = 0; }
+        }
+        buffer.push(formatted); bufferBytes += bytes; size += bytes;
+        if (lv >= flushOn || bufferBytes >= maxBufferBytes) flush();
+      } catch (e) { fail(e); }
+    }
+    function log(levelName, text) {
+      const lv = red4extLogLevelIndex(levelName);
+      if (lv < 0 || lv > 5) throw Error("Invalid log level: " + levelName);
+      // Console and file obey the same level, like upstream's sinks on one spdlog logger.
+      if (lv < level) { dropped++; return false; }
+      const line = sanitize(text), t = now();
+      counters[RED4EXT_MP_LOG_LEVELS[lv]]++;
+      const method = lv <= 1 ? "debug" : lv === 2 ? "info" : lv === 3 ? "warn" : "error";
+      const tag = lv === 0 ? "[trace] " : lv === 5 ? "[critical] " : "";
+      try { (typeof out[method] === "function" ? out[method] : out.log).call(out, prefix + tag + line); } catch (_) {}
+      if (!closed) writeFile(lv, line, t);
+      return true;
+    }
+    return {api: Object.freeze({log}), flush, get fileName() { return file && path ? path.basename(file) : null; }, get fileEnabled() { return !disabled; }};
+  }
+
+  const get = id => { let s = sinks.get(id); if (!s) sinks.set(id, s = makeSink(id, id, false)); return s; };
+  const loaderSink = makeSink("loader", RED4EXT_MP_LOADER_LOG_STEM, true);
+
+  function forPlugin(id) {
+    if (typeof id !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(id)) throw Error("Invalid plugin id");
+    return get(id).api;
+  }
+  function setLevel(name) {
+    const i = red4extLogLevelIndex(name);
+    if (i < 0) throw Error("Invalid log level: " + name);
+    level = i; return RED4EXT_MP_LOG_LEVELS[i];
+  }
+  function flushAll() { for (const s of sinks.values()) s.flush(); loaderSink.flush(); }
+  function close() { flushAll(); closed = true; }
+  // LoggerSystem::RotateLogs: per stem keep the newest max_files logs (name order, timestamps sort
+  // chronologically), delete the rest. Unlike upstream, files of unknown stems are never removed.
+  function rotateAll(ids = []) {
+    if (!useFiles) return 0;
+    if (!Array.isArray(ids)) throw Error("Invalid plugin list");
+    let entries;
+    try { entries = fs.readdirSync(paths.logs); } catch (_) { return 0; } // upstream: ignore and retry next time
+    const stems = new Set([RED4EXT_MP_LOADER_LOG_STEM]);
+    for (const id of ids) if (typeof id === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(id)) stems.add(id);
+    const open = new Set([...sinks.values(), loaderSink].map(s => s.fileName).filter(Boolean));
+    let removed = 0;
+    for (const stem of stems) {
+      const pattern = new RegExp("^" + stem.replace(/[-.]/g, "\\$&") + "-\\d{4}-\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2}(\\.\\d{1,5})?\\.log$");
+      const logs = [];
+      for (const name of entries) {
+        if (typeof name !== "string" || !pattern.test(name)) continue;
+        const full = path.join(paths.logs, name);
+        try { if (fs.lstatSync(full).isFile()) logs.push(name); } catch (_) {}
+      }
+      logs.sort((a, b) => a < b ? 1 : a > b ? -1 : 0);
+      for (let i = maxFiles; i < logs.length; i++) {
+        if (open.has(logs[i])) continue;
+        try { fs.unlinkSync(path.join(paths.logs, logs[i])); removed++; } catch (_) {}
+      }
+    }
+    return removed;
+  }
+  function counts() {
+    const files = {};
+    if (loaderSink.fileName) files["(loader)"] = loaderSink.fileName;
+    for (const [id, s] of sinks) if (s.fileName) files[id] = s.fileName;
+    return Object.freeze({...counters, dropped, fileErrors, level: RED4EXT_MP_LOG_LEVELS[level], files: Object.freeze(files), fileOutput: useFiles});
+  }
+
+  return Object.freeze({forPlugin, loader: loaderSink.api, levels: RED4EXT_MP_LOG_LEVELS, setLevel, flushAll, close, rotateAll, counts,
+    get level() { return RED4EXT_MP_LOG_LEVELS[level]; }});
+}
+
+// dev.console: upstream allocates a local Windows console and adds a stdout sink to the same logger (so the
+// console obeys the level exactly like the file). CyberMP always has a console and plugin output already goes
+// there through the level filter, so only the 'red4ext' command is added, via documented mp.commands:
+// server cb(player,args) https://docs.cyber.mp/reference/server/api/global/mpcommands/
+// client cb(id,args)     https://docs.cyber.mp/reference/client/api/global/mpcommands/
+// The server callback is invoked by connected players, not by the operator, so on the server the command is
+// read-only (no runtime level change) and every accepted invocation is logged with the player id at warn level.
+// Per-player rate limit (same window as the bridge: 5 calls/s): excess calls are ignored, counted, and reported in
+// one summary line when that player's window rolls over (or at dispose), not with one synchronous flush each.
+function createDevConsole({commands, sinks, describe, getDiagnostics, side, config, console: out, now = () => Date.now()} = {}) {
+  if (side !== "server" && side !== "client") throw Error("Invalid side");
+  if (typeof now !== "function") throw Error("Invalid clock");
+  if (!sinks || typeof sinks.loader?.log !== "function") throw Error("Sinks required");
+  if (!config || !config.dev) throw Error("Config required");
+  const print = line => { try { (out && typeof out.info === "function" ? out.info : (out && out.log) || (() => {})).call(out, "[RED4ext-MP/" + side + "/console] " + line); } catch (_) {} };
+  if (config.dev.wait_for_debugger) sinks.loader.log("warn", "dev.wait_for_debugger nu este suportat pe CyberMP: nu există API documentat pentru depanator");
+  if (!config.dev.console) return () => {};
+  const readOnly = side === "server";
+  const usage = readOnly ? "Utilizare: red4ext status | plugins | incompatible | loglevel | config"
+    : "Utilizare: red4ext status | plugins | incompatible | loglevel [nivel] | config";
+  const diag = () => { if (typeof getDiagnostics !== "function") throw Error("diagnosticul nu este disponibil"); return getDiagnostics() || {}; };
+  function run(args) {
+    const list = Array.isArray(args) ? args.map(String) : typeof args === "string" ? args.trim().split(/\s+/).filter(Boolean) : [];
+    const [sub, arg] = list;
+    if (sub === "status") {
+      const d = diag(), c = sinks.counts();
+      print("parte=" + side + " versiune=" + (d.version ?? "?") + " pornit=" + !!d.started + " oprit=" + !!d.stopped + " pluginuri=" + (Array.isArray(d.plugins) ? d.plugins.length : 0) + " erori=" + (Array.isArray(d.errors) ? d.errors.length : 0));
+      print("log: nivel=" + c.level + " fișiere=" + c.fileOutput + " filtrate=" + c.dropped + " erori_fișier=" + c.fileErrors);
+    } else if (sub === "plugins") {
+      const p = Array.isArray(diag().plugins) ? diag().plugins : [];
+      if (!p.length) print("Niciun plugin încărcat");
+      for (const e of p) print(String(e.id) + " " + String(e.version) + " [" + String(e.state) + "]");
+    } else if (sub === "incompatible") {
+      const d = diag(), items = Array.isArray(d.incompatible) ? d.incompatible : Array.isArray(d.errors) ? d.errors : [];
+      if (!items.length) print("Niciun plugin incompatibil sau eșuat");
+      for (const e of items) print(typeof e === "object" && e ? String(e.plugin ?? e.id) + " (" + String(e.phase ?? e.reason ?? "?") + "): " + String(e.message ?? "") : String(e));
+    } else if (sub === "loglevel") {
+      if (arg === undefined) print("Nivel curent: " + sinks.level);
+      else if (readOnly) print("Schimbarea nivelului de log nu este permisă prin comandă pe server; modificați logging.level în config.toml");
+      else if (red4extLogLevelIndex(arg) < 0) print("Nivel necunoscut: " + arg + " (trace, debug, info, warn, error, critical, off)");
+      else print("Nivel setat: " + sinks.setLevel(arg));
+    } else if (sub === "config") {
+      if (typeof describe !== "function") print("Configurația nu este disponibilă");
+      else for (const line of describe()) print(line);
+    } else print(usage);
+  }
+  const playerId = player => { try { const id = player && typeof player === "object" ? player.id : player; return Number.isSafeInteger(id) ? String(id) : "?"; } catch (_) { return "?"; } };
+  const RATE_LIMIT = 5, RATE_WINDOW_MS = 1000, MAX_TRACKED = 1024;
+  const windows = new Map(); // player id -> {start, count, suppressed}
+  const summarize = (who, w) => { if (w.suppressed) sinks.loader.log("warn", "Comanda 'red4ext': " + w.suppressed + " invocări ignorate de la jucătorul " + who + " (limită " + RATE_LIMIT + "/s)"); };
+  function admit(who) {
+    const t = now();
+    let w = windows.get(who);
+    if (w && t - w.start >= RATE_WINDOW_MS) { summarize(who, w); windows.delete(who); w = undefined; }
+    if (!w) {
+      if (windows.size >= MAX_TRACKED) {
+        for (const [k, v] of windows) if (t - v.start >= RATE_WINDOW_MS) { summarize(k, v); windows.delete(k); }
+        if (windows.size >= MAX_TRACKED) return false; // every tracked player is inside its window: refuse, bounded memory
+      }
+      windows.set(who, w = {start: t, count: 0, suppressed: 0});
+    }
+    if (w.count >= RATE_LIMIT) { w.suppressed++; return false; }
+    w.count++;
+    return true;
+  }
+  const handler = readOnly ? (player, args) => {
+    const who = playerId(player);
+    if (!admit(who)) return;
+    let shown = ""; try { shown = (Array.isArray(args) ? args.map(String).join(" ") : String(args ?? "")).replace(/[\r\n]+/g, " ").slice(0, 128); } catch (_) {}
+    sinks.loader.log("warn", "Comanda 'red4ext' invocată de jucătorul " + who + ": " + shown);
+    try { run(args); } catch (e) { print("Eroare: " + (e && e.message || e)); }
+  } : (id, args) => { try { run(args); } catch (e) { print("Eroare: " + (e && e.message || e)); } };
+  let registered = false;
+  if (commands && typeof commands.add === "function") {
+    try { commands.add("red4ext", handler); registered = true; }
+    catch (e) { sinks.loader.log("warn", "Comanda 'red4ext' nu a putut fi înregistrată: " + (e && e.message || e)); }
+  } else sinks.loader.log("warn", "mp.commands nu este disponibil; comanda 'red4ext' nu este înregistrată");
+  let disposed = false;
+  return () => {
+    if (disposed) return; disposed = true;
+    if (registered && typeof commands.remove === "function") { try { commands.remove("red4ext"); } catch (_) {} }
+    for (const [k, v] of windows) { try { summarize(k, v); } catch (_) {} }
+    windows.clear();
+  };
+}
+
+// Fault journal: adapted replacement for RED4ext's AssertionFailed / gsmState_SessionActive hooks.
+// Engine assertions and session error codes need address hooks (unavailable on CyberMP); this records
+// plugin faults (load failures, uncaught callback/hook errors) with the first JS stack frame, and named
+// session transitions (core.js feeds the dispatched CyberMP stages and resourceStop).
+// ELoadingScreenState values from https://docs.cyber.mp/reference/client/api/enums/eloadingscreenstate/
+const RED4EXT_MP_LOADING_SCREEN_STATES = Object.freeze({1: "Started", 2: "Loading", 3: "PreEnded", 4: "Hidden"});
+
+// maxReports: crash/ keeps the newest N reports (server-entry.js passes logging.max_files).
+function createFaultJournal({side, sink, fs = null, path = null, paths = null, now = () => Date.now(), limit = 100, maxReports = 5} = {}) {
+  if (side !== "server" && side !== "client") throw Error("Invalid side");
+  if (!sink || typeof sink.log !== "function") throw Error("Sink required");
+  if (typeof now !== "function") throw Error("Invalid clock");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) throw Error("Invalid fault limit");
+  if (!Number.isSafeInteger(maxReports) || maxReports < 1 || maxReports > 10000) throw Error("Invalid crash report limit");
+  const sessionLimit = 200, maxReportBytes = 262144, maxMessage = 1024, maxDetail = 256;
+  const canWrite = side === "server" && !!fs && !!path && !!paths && typeof paths.crash === "string";
+  const faults = [], events = [];
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  const iso = t => { const d = new Date(t); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) + "." + pad(d.getMilliseconds(), 3); };
+  const stamp = t => { const d = new Date(t); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "-" + pad(d.getHours()) + "-" + pad(d.getMinutes()) + "-" + pad(d.getSeconds()); };
+  const clip = (s, n) => { s = String(s).replace(/\r/g, ""); return s.length > n ? s.slice(0, n) : s; };
+  const oneLine = s => String(s).replace(/[\r\n]+/g, " ");
+  const utf8Length = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 0x80 ? 1 : c < 0x800 ? 2 : (c >= 0xd800 && c < 0xdc00) ? (i++, 4) : 3; } return n; };
+  const safeLog = (level, text) => { try { sink.log(level, text); } catch (_) {} };
+
+  // V8 stack frames: "    at fn (file:line:col)" or "    at file:line:col". Only the stack string is read.
+  function locate(stack) {
+    if (typeof stack !== "string") return null;
+    for (const raw of stack.split("\n").slice(0, 64)) {
+      const m = /^\s*at\s+(?:.*\()?([^()]+?):(\d+):(\d+)\)?\s*$/.exec(raw.slice(0, 1024));
+      if (m) return clip(m[1], 512) + ":" + m[2] + ":" + m[3];
+    }
+    return null;
+  }
+
+  function record(pluginId, phase, error) {
+    const plugin = typeof pluginId === "string" && pluginId ? clip(oneLine(pluginId), 64) : "(loader)";
+    const ph = typeof phase === "string" && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(phase) ? phase : "unknown";
+    let message, stack;
+    try { message = error && typeof error === "object" && "message" in error ? String(error.message) : String(error); } catch (_) { message = "<eroare neconvertibilă>"; }
+    try { stack = error && typeof error === "object" ? error.stack : undefined; } catch (_) { stack = undefined; }
+    const entry = Object.freeze({plugin, phase: ph, message: clip(message, maxMessage), location: locate(stack), time: now()});
+    faults.push(entry);
+    if (faults.length > limit) faults.splice(0, faults.length - limit);
+    safeLog("error", "Defect plugin " + plugin + " (" + ph + "): " + oneLine(entry.message) + (entry.location ? " la " + entry.location : ""));
+    return entry;
+  }
+
+  function sessionEvent(name, detail) {
+    if (typeof name !== "string" || !/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(name)) throw Error("Invalid session event name");
+    const d = detail === undefined || detail === null ? null : clip(oneLine(detail), maxDetail);
+    const entry = Object.freeze({name, detail: d, time: now()});
+    events.push(entry);
+    if (events.length > sessionLimit) events.splice(0, events.length - sessionLimit);
+    safeLog("info", "Sesiune: " + name + (d === null ? "" : " " + d));
+    return entry;
+  }
+
+  // Name mapping for a LoadingScreenSystem.OnLoadingScreenStateChange feed (client). Not fed in v0.2.0: the method is
+  // documented without a subscription mechanism. Documented names, numeric value otherwise.
+  const loadingScreenState = value => {
+    const n = Number(value);
+    return Number.isInteger(n) && Object.prototype.hasOwnProperty.call(RED4EXT_MP_LOADING_SCREEN_STATES, n) ? RED4EXT_MP_LOADING_SCREEN_STATES[n] : String(value);
+  };
+
+  // Keep the newest maxReports regular files named crash-<stamp>[-N].log (ordered by stamp, then N);
+  // anything else, symlinks and directories (checked with lstat) are never removed. Errors are ignored.
+  function pruneReports(keep) {
+    let entries;
+    try { entries = fs.readdirSync(paths.crash); } catch (_) { return 0; }
+    const reports = [];
+    for (const name of entries) {
+      const m = typeof name === "string" && /^crash-(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})(?:-(\d{1,2}))?\.log$/.exec(name);
+      if (!m) continue;
+      try { if (fs.lstatSync(path.join(paths.crash, name)).isFile()) reports.push({name, stamp: m[1], n: m[2] ? Number(m[2]) : 0}); } catch (_) {}
+    }
+    reports.sort((a, b) => a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : b.n - a.n);
+    let removed = 0;
+    for (let i = maxReports; i < reports.length; i++) {
+      if (reports[i].name === keep) continue;
+      try { fs.unlinkSync(path.join(paths.crash, reports[i].name)); removed++; } catch (_) {}
+    }
+    return removed;
+  }
+
+  function writeCrashReport(reason) {
+    if (!canWrite) return null;
+    const t = now();
+    const head = ["Raport de eroare RED4ext-MP", "---------------------------", "Moment: " + iso(t), "Parte: " + side,
+      "Motiv: " + oneLine(clip(reason === undefined ? "nespecificat" : reason, maxMessage)),
+      "Notă: aserțiunile motorului nu sunt disponibile pe CyberMP; raportul conține doar defectele pluginurilor JS.", ""];
+    const faultLines = faults.map(f => "[" + iso(f.time) + "] plugin=" + f.plugin + " faza=" + f.phase + " loc=" + (f.location || "necunoscut") + " mesaj=" + oneLine(f.message));
+    const eventLines = events.slice(-50).map(e => "[" + iso(e.time) + "] " + e.name + (e.detail === null ? "" : " " + e.detail));
+    const build = (fl, el) => head.concat("Defecte (" + fl.length + " din " + faults.length + "):", fl, "", "Evenimente de sesiune (" + el.length + "):", el, "").join("\n");
+    let fl = faultLines, el = eventLines, contents = build(fl, el);
+    // 256 KiB cap: drop oldest session events, then oldest faults.
+    while (utf8Length(contents) > maxReportBytes && (el.length || fl.length)) {
+      if (el.length) el = el.slice(Math.ceil(el.length / 2)); else fl = fl.slice(Math.ceil(fl.length / 2));
+      contents = build(fl, el);
+    }
+    const taken = file => { try { fs.lstatSync(file); return true; } catch (e) { if (e && e.code === "ENOENT") return false; throw e; } };
+    let temporary = null, committed = false;
+    try {
+      fs.mkdirSync(paths.crash, {recursive: true, mode: 0o700});
+      let name = null, target = null;
+      for (let i = 0; i < 100; i++) {
+        const n = "crash-" + stamp(t) + (i ? "-" + i : "") + ".log", p = path.join(paths.crash, n);
+        if (!taken(p)) { name = n; target = p; break; }
+      }
+      if (name === null) throw Error("nu există un nume liber pentru raport în această secundă");
+      temporary = target + "." + Math.random().toString(36).slice(2) + ".tmp";
+      const fd = fs.openSync(temporary, "wx", 0o600);
+      try { fs.writeFileSync(fd, contents, "utf8"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      // Re-check right before the rename so an existing report is never replaced.
+      if (taken(target)) throw Error("raportul " + name + " există deja");
+      fs.renameSync(temporary, target);
+      committed = true;
+      safeLog("error", "Raport de eroare scris: " + name);
+      pruneReports(name);
+      return name;
+    } catch (e) {
+      safeLog("error", "Raportul de eroare nu a putut fi scris: " + (e && e.message || e));
+      return null;
+    } finally {
+      if (!committed && temporary) { try { fs.unlinkSync(temporary); } catch (_) {} }
+    }
+  }
+
+  return Object.freeze({record, list: () => faults.map(f => ({...f})), writeCrashReport, sessionEvent,
+    sessionEvents: () => events.map(e => ({...e})), loadingScreenState, locate,
+    clear() { faults.length = 0; events.length = 0; }});
+}
+
+// Source-level adaptation of RED4ext's PluginSystem (src/dll/Systems/PluginSystem.cpp, PluginBase.cpp, v1/Plugin.cpp).
+// Plugins are JS objects {Supports, Query, Main}; a plugin handle is its string id instead of an HMODULE.
+// No DLLs, no binary ABI, no process memory access. The App bootstrap (App.cpp, ESystemType ordering) and the
+// Image::IsCyberpunk gate are not ported: server-entry.js/client-entry.js start the systems in a fixed order and the
+// resource manifest (server_script/client_script) already decides which side runs which bundle.
+// Log wording mirrors upstream spdlog messages where an upstream equivalent exists.
+function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, runtimeCheck=null,
+  validPluginId, parseVersion, compareSem, mpVersion=null, isStopped=null}) {
+  if(!["client","server"].includes(side))throw Error("Invalid loader side");
+  if(typeof validPluginId!=="function"||typeof parseVersion!=="function"||typeof compareSem!=="function")throw Error("Loader validators missing");
+  if(runtimeCheck!==null&&typeof runtimeCheck!=="function")throw Error("Invalid runtimeCheck");
+  const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+  const PRE=["","alpha","beta","rc"];
+  const msg=e=>{let m;try{m=e&&typeof e==="object"&&typeof e.message==="string"?e.message:String(e);}catch(_){m="unknown error";}return m.slice(0,300);};
+  const warn=m=>(log.warn||log.log).call(log,"[RED4ext-MP] "+m);
+  const info=m=>(log.info||log.log).call(log,"[RED4ext-MP] "+m);
+  // SemVer: version string or {major,minor,patch,prerelease:{type,number}} -> canonical string (validated by parseVersion).
+  function semString(v){
+    if(typeof v==="string"){parseVersion(v);return v;}
+    if(!v||typeof v!=="object")throw Error("Expected SemVer");
+    const t=v.prerelease?.type??0,n=v.prerelease?.number??0;
+    if(!Number.isInteger(t)||t<0||t>3||!Number.isInteger(n)||(t===0&&n!==0))throw Error("Invalid SemVer prerelease");
+    const s=v.major+"."+v.minor+"."+v.patch+(t?"-"+PRE[t]+"."+n:"");
+    parseVersion(s);return s;
+  }
+  const FILE_KEYS=["major","minor","build","revision"];
+  function fileVer(v){
+    if(!v||typeof v!=="object")throw Error("Invalid runtime FileVer");
+    const p=FILE_KEYS.map(k=>v[k]);
+    if(p.some(x=>!Number.isInteger(x)||x<0||x>65535))throw Error("Invalid runtime FileVer");
+    return Object.freeze({major:p[0],minor:p[1],build:p[2],revision:p[3]});
+  }
+  const fileStr=f=>FILE_KEYS.map(k=>f[k]).join(".");
+  // Upstream constants: RED4EXT_API_VERSION_1_COMPAT_0..RED4EXT_API_VERSION_1, RED4EXT_V1_SDK_VERSION_1_0_0_COMPAT_0_5_0,
+  // RED4EXT_V1_RUNTIME_VERSION_INDEPENDENT. Values come from createSdkValues; only the 0.5.0 floor and the all-0xFFFF
+  // INDEPENDENT FileVer fall back to the upstream literals.
+  const apiMin=values?.ApiVersion?.MIN, apiMax=values?.ApiVersion?.MAX;
+  if(!Number.isInteger(apiMin)||!Number.isInteger(apiMax)||apiMin<0||apiMin>apiMax)throw Error("Invalid ApiVersion values");
+  if(values?.SdkVersion?.CURRENT===undefined)throw Error("Invalid SdkVersion values");
+  const sdkCurrent=semString(values.SdkVersion.CURRENT), sdkMinimum=semString(values.SdkVersion.MINIMUM??"0.5.0");
+  const INDEPENDENT=fileVer(values?.RuntimeVersions?.INDEPENDENT??{major:65535,minor:65535,build:65535,revision:65535});
+  const independent=f=>FILE_KEYS.every(k=>f[k]===INDEPENDENT[k]);
+  const plugins=config?.plugins;
+  if(plugins!==undefined&&plugins!==null&&(typeof plugins!=="object"||Array.isArray(plugins)))throw Error("Invalid loader plugins config");
+  const enabled=plugins?.enabled===undefined?true:plugins.enabled;
+  if(typeof enabled!=="boolean")throw Error("Invalid plugins.enabled");
+  const ignoredList=plugins?.ignored??[];
+  if(!Array.isArray(ignoredList)||ignoredList.some(x=>typeof x!=="string"))throw Error("Invalid plugins.ignored");
+  const ignored=new Set(ignoredList);
+
+  const registered=new Map(), active=[], incompatible=[], rejected=[], warnedHandles=new Set();
+  const LIMIT=256;
+  const pushIncompatible=(id,name,reason,phase)=>{if(incompatible.length<LIMIT)incompatible.push(Object.freeze({id,name:name??id,reason,phase}));};
+  const fault=(entry,phase,e)=>{
+    if(typeof report==="function"){try{report(entry,phase,e);return;}catch(_){}}
+    (log.error||log.log).call(log,"[RED4ext-MP] "+entry.info.id+" "+phase+": "+msg(e));
+  };
+  const bad=(phase,reason)=>{const e=Error(reason);e.loaderPhase=phase;throw e;};
+  const sync=(r,what)=>{if(r&&typeof r.then==="function"){Promise.resolve(r).catch(()=>{});throw Error(what+" must be synchronous");}return r;};
+
+  // PluginInfo* draft: Query may assign the known fields only (fill-in semantics of the C struct).
+  function makeDraft(){
+    const target=Object.seal({sdk:null,name:"",author:"",version:null,runtime:null,id:undefined,dependencies:[],
+      minRuntimeVersion:undefined,requiresCapabilities:[],side:undefined});
+    const deny=k=>{throw TypeError("Unknown PluginInfo field: "+String(k));};
+    const proxy=new Proxy(target,{
+      set(t,k,v){if(!own(t,k))deny(k);t[k]=v;return true;},
+      defineProperty(t,k,d){if(!own(t,k)||!own(d,"value"))deny(k);t[k]=d.value;return true;},
+      deleteProperty(_,k){throw TypeError("PluginInfo field cannot be deleted: "+String(k));}
+    });
+    return {target,proxy};
+  }
+
+  function evaluateRuntime(fn,runtime){
+    const r=fn(runtime);
+    if(r===true||r===false)return {compatible:r,reason:""};
+    if(r===null||r===undefined)return {compatible:null,reason:""};
+    if(typeof r==="object"&&(r.compatible===true||r.compatible===false||r.compatible===null||r.compatible===undefined))
+      return {compatible:r.compatible??null,reason:typeof r.reason==="string"?r.reason.slice(0,200):""};
+    throw Error("Invalid runtime check result");
+  }
+
+  // Every known field of the Query result is read exactly once into a plain object, so getters cannot return one
+  // value at validation time and another when stored (time-of-check/time-of-use).
+  const INFO_KEYS=["id","name","author","version","sdk","runtime","dependencies","minRuntimeVersion","requiresCapabilities","side"];
+  function snapshotInfo(src){
+    const o={};for(const k of INFO_KEYS)o[k]=src[k];
+    if(Array.isArray(o.dependencies))o.dependencies=Array.prototype.slice.call(o.dependencies,0,65).map(d=>
+      typeof d==="string"?d:d&&typeof d==="object"?{id:d.id,minVersion:d.minVersion,maxVersionExclusive:d.maxVersionExclusive}:d);
+    if(Array.isArray(o.requiresCapabilities))o.requiresCapabilities=Array.prototype.slice.call(o.requiresCapabilities,0,65);
+    return o;
+  }
+
+  // Normalizes a Query result snapshot into the frozen PluginInfo, in upstream check order (Query -> runtime -> SDK).
+  function normalize(raw){
+    const id=raw.id;
+    if(id===undefined)bad("Query","missing id");
+    if(!validPluginId(id))bad("Query","invalid id");
+    if(ignored.has(id))return {ignored:true,id};
+    let name=raw.name;
+    if(name===undefined||name===null||name===""){warn("'"+id+"' does not have a name; using its id (MP compatibility)");name=id;}
+    if(typeof name!=="string"||name.length>128)bad("Query","invalid name");
+    let author=raw.author;
+    if(author===undefined||author===null||author===""){warn("'"+id+"' does not have any author(s) (MP compatibility: accepted)");author="";}
+    if(typeof author!=="string"||author.length>128)bad("Query","invalid author");
+    if(raw.version===undefined||raw.version===null)bad("Query","missing version");
+    let version;try{version=semString(raw.version);}catch(e){bad("Query","invalid version: "+msg(e));}
+    let runtime;
+    if(raw.runtime===undefined||raw.runtime===null){warn("PluginInfo.runtime missing for '"+id+"'; assuming RED4EXT_V1_RUNTIME_VERSION_INDEPENDENT");runtime=INDEPENDENT;}
+    else if(raw.runtime==="independent")runtime=INDEPENDENT;
+    else try{runtime=fileVer(raw.runtime);}catch(e){bad("Query","invalid runtime: "+msg(e));}
+    let sdk;
+    if(raw.sdk===undefined||raw.sdk===null){warn("PluginInfo.sdk missing for '"+id+"'; assuming current");sdk=sdkCurrent;}
+    else try{sdk=semString(raw.sdk);}catch(e){bad("Query","invalid sdk version: "+msg(e));}
+    const deps=raw.dependencies??[];
+    if(!Array.isArray(deps)||deps.length>64)bad("Query","invalid dependencies");
+    const requirements=deps.map(dep=>{
+      const d=typeof dep==="string"?{id:dep}:dep;
+      if(!d||!validPluginId(d.id))bad("Query","invalid dependency");
+      try{
+        if(d.minVersion!==undefined)parseVersion(d.minVersion);
+        if(d.maxVersionExclusive!==undefined)parseVersion(d.maxVersionExclusive);
+      }catch(e){bad("Query","invalid dependency version: "+d.id);}
+      if(d.minVersion&&d.maxVersionExclusive&&compareSem(d.minVersion,d.maxVersionExclusive,true)>=0)bad("Query","invalid dependency range: "+d.id);
+      if(d.id===id)bad("Query","plugin depends on itself");
+      return Object.freeze({id:d.id,minVersion:d.minVersion,maxVersionExclusive:d.maxVersionExclusive});
+    });
+    if(new Set(requirements.map(d=>d.id)).size!==requirements.length)bad("Query","duplicate dependency");
+    const required=raw.requiresCapabilities??[];
+    if(!Array.isArray(required)||required.length>64||required.some(k=>typeof k!=="string"))bad("Query","invalid requiresCapabilities");
+    if(raw.side!==undefined&&raw.side!=="client"&&raw.side!=="server")bad("Query","invalid side");
+    if(raw.minRuntimeVersion!==undefined){try{parseVersion(raw.minRuntimeVersion);}catch(e){bad("Query","invalid minRuntimeVersion");}}
+    const out=Object.freeze({id,name,author,version,sdk,runtime,dependencies:Object.freeze(requirements.map(d=>d.id)),
+      requiresCapabilities:Object.freeze([...required]),side,minRuntimeVersion:raw.minRuntimeVersion}); // side = loader side, as core.js
+    let runtimePending=false;
+    if(!independent(runtime)){
+      let verdict={compatible:null,reason:""};
+      if(runtimeCheck){try{verdict=evaluateRuntime(runtimeCheck,runtime);}catch(e){warn("Runtime check failed for '"+id+"': "+msg(e));}}
+      if(verdict.compatible===false)bad("Runtime",name+" (version: "+version+") is incompatible with the current patch. The requested runtime of the plugin is "+fileStr(runtime)+(verdict.reason?" ("+verdict.reason+")":""));
+      // A server never learns a game version, so an unconfirmed specific runtime would stay pending forever: fail closed.
+      if(verdict.compatible!==true&&side==="server")bad("Runtime",name+" (version: "+version+") requests runtime "+fileStr(runtime)+" but the server has no game runtime to check; use runtime 'independent'");
+      runtimePending=verdict.compatible!==true;
+    }
+    if(compareSem(sdk,sdkMinimum)<0)bad("Sdk",name+" (version: "+version+") uses RED4ext.SDK v"+sdk+" which is not supported. Recompile the plugin with RED4ext.SDK >= "+sdkMinimum);
+    if(raw.side!==undefined&&raw.side!==side)bad("Side","plugin side mismatch: "+raw.side);
+    const missing=required.find(k=>!own(capabilities,k)||capabilities[k]!==true);
+    if(missing!==undefined)bad("Capabilities","required capability unavailable: "+missing);
+    if(raw.minRuntimeVersion!==undefined){
+      if(typeof mpVersion!=="string")bad("Runtime","MP runtime version unknown; minRuntimeVersion cannot be checked");
+      if(compareSem(mpVersion,raw.minRuntimeVersion,true)<0)bad("Runtime","incompatible MP runtime: requires >= "+raw.minRuntimeVersion);
+    }
+    return {info:out,requirements,runtimePending};
+  }
+
+  function register(modules){
+    if(!Array.isArray(modules))throw Error("Expected plugin module array");
+    const accepted=[],out=[];
+    const reject=(index,id,reason,phase,kind,name)=>{
+      const r=Object.freeze({id,index,reason,phase,kind});out.push(r);
+      if(kind==="incompatible")pushIncompatible(id,name,reason,phase);else if(rejected.length<LIMIT)rejected.push(r);
+      (kind==="disabled"||kind==="ignored"?(log.debug||log.log):(log.warn||log.log)).call(log,"[RED4ext-MP] module #"+index+(id?" '"+id+"'":"")+" skipped ("+phase+"): "+reason);
+    };
+    if(!enabled){modules.forEach((_,i)=>reject(i,null,"plugins disabled by config","Config","disabled"));return {accepted,rejected:out};}
+    modules.forEach((m,i)=>{
+      if(!m||(typeof m!=="object"&&typeof m!=="function"))return reject(i,null,"not a plugin","Module","not-a-plugin");
+      let supports,query,main,staticId;
+      try{supports=m.Supports;query=m.Query;main=m.Main;staticId=m.id;}
+      catch(e){return reject(i,null,"not a plugin: exports unreadable: "+msg(e),"Module","not-a-plugin");}
+      // Optional static `id` export: upstream ignores by file stem before LoadLibrary, so an ignored plugin's code never
+      // runs. Without a static id the id is only known after Query, so Supports and Query of ignored plugins still run.
+      if(staticId!==undefined&&!validPluginId(staticId))return reject(i,null,"not a plugin: invalid static id","Module","not-a-plugin");
+      if(staticId!==undefined&&ignored.has(staticId))return reject(i,staticId,"ignored by config","Config","ignored");
+      if(supports!==undefined&&typeof supports!=="function")return reject(i,null,"not a plugin: Supports is not a function","Supports","not-a-plugin");
+      if(typeof query!=="function")return reject(i,null,"not a plugin: could not retrieve 'Query' function","Query","not-a-plugin");
+      // Upstream PluginBase::Main skips the call when 'Main' is not exported; a non-function export is malformed.
+      if(main!==undefined&&typeof main!=="function")return reject(i,null,"not a plugin: Main is not a function","Main","not-a-plugin");
+      // MP compatibility (published contract sdk/red4ext-mp.d.ts: `Supports?()`): a module with Query but no Supports
+      // is assumed to target RED4EXT_API_VERSION_1. Upstream treats it as a dependency DLL instead.
+      let apiVersion,assumedApi=false;
+      if(supports===undefined){apiVersion=apiMax;assumedApi=true;}
+      else{
+        try{apiVersion=sync(supports.call(m),"Supports");}
+        catch(e){return reject(i,staticId??null,"an exception occurred while calling 'Supports': "+msg(e),"Supports","incompatible");}
+        if(!Number.isInteger(apiVersion)||apiVersion<apiMin||apiVersion>apiMax)return reject(i,staticId??null,"unsupported API version "+String(apiVersion).slice(0,32),"Supports","incompatible");
+      }
+      let raw;
+      try{
+        const d=makeDraft(),r=sync(query.call(m,d.proxy),"Query");
+        raw=snapshotInfo(r&&typeof r==="object"?r:d.target);
+      }catch(e){return reject(i,staticId??null,"an exception occurred while calling 'Query': "+msg(e),"Query","incompatible");}
+      let res;
+      try{
+        if(staticId!==undefined&&raw.id!==staticId)bad("Query","static id does not match Query id");
+        res=normalize(raw);
+      }catch(e){
+        const id=validPluginId(raw.id)?raw.id:null,name=typeof raw.name==="string"&&raw.name?raw.name.slice(0,128):undefined;
+        return reject(i,id,msg(e),e.loaderPhase||"Query","incompatible",name);
+      }
+      if(res.ignored)return reject(i,res.id,"ignored by config","Config","ignored");
+      if(registered.has(res.info.id))return reject(i,res.info.id,"duplicate plugin","Query","incompatible",res.info.name);
+      if(assumedApi)warn("'"+res.info.id+"' does not export Supports; assuming RED4EXT_API_VERSION_1 (MP compatibility)");
+      const entry={plugin:m,info:res.info,requirements:res.requirements,cleanups:[],state:"registered",sdk:null,index:i,
+        runtimePending:res.runtimePending,apiVersion,assumedApi};
+      registered.set(entry.info.id,entry);accepted.push(entry);
+    });
+    return {accepted,rejected:out};
+  }
+
+  // Dependency order with per-plugin isolation: only the broken plugin and its dependents are skipped.
+  // Dependencies outside the batch resolve against plugins registered by earlier register() calls; such a dependency
+  // must be registered or active (loadAll then requires it to be active, so load earlier batches first).
+  function order(accepted){
+    if(!Array.isArray(accepted))throw Error("Expected accepted entries");
+    const byId=new Map(accepted.map(e=>[e.info.id,e])), reason=new Map();
+    const state=new Map(),stack=[];
+    const external=id=>{const e=registered.get(id);return e&&!byId.has(id)?e:null;};
+    function visit(id){
+      if(state.get(id)===2)return;
+      if(state.get(id)===1){
+        const cycle=stack.slice(stack.indexOf(id));
+        for(const c of cycle)if(!reason.has(c))reason.set(c,"circular dependency: "+[...cycle,id].join(" -> "));
+        return;
+      }
+      state.set(id,1);stack.push(id);
+      const entry=byId.get(id);
+      for(const dep of entry.requirements){
+        let d=byId.get(dep.id);
+        if(!d){
+          d=external(dep.id);
+          if(!d){if(!reason.has(id))reason.set(id,"missing dependency: "+dep.id);continue;}
+          if(d.state!=="registered"&&d.state!=="loading"&&d.state!=="active"){if(!reason.has(id))reason.set(id,"dependency not active: "+dep.id);continue;}
+        }else visit(dep.id);
+        const v=d.info.version;
+        if(((dep.minVersion&&compareSem(v,dep.minVersion,true)<0)||(dep.maxVersionExclusive&&compareSem(v,dep.maxVersionExclusive,true)>=0))&&!reason.has(id))
+          reason.set(id,"incompatible dependency version: "+dep.id+" ("+v+")");
+      }
+      stack.pop();state.set(id,2);
+    }
+    for(const e of accepted)visit(e.info.id);
+    for(let changed=true;changed;){
+      changed=false;
+      for(const e of accepted){
+        if(reason.has(e.info.id))continue;
+        const broken=e.requirements.find(d=>reason.has(d.id));
+        if(broken){reason.set(e.info.id,"dependency skipped: "+broken.id);changed=true;}
+      }
+    }
+    const ordered=[],skipped=[],done=new Set();
+    function emit(e){
+      if(done.has(e.info.id))return;done.add(e.info.id);
+      for(const d of e.requirements)if(byId.has(d.id))emit(byId.get(d.id));
+      ordered.push(e);
+    }
+    for(const e of accepted){
+      const r=reason.get(e.info.id);
+      if(r===undefined){emit(e);continue;}
+      e.state="skipped";skipped.push(Object.freeze({id:e.info.id,reason:r}));
+      pushIncompatible(e.info.id,e.info.name,r,"Dependencies");
+      warn(e.info.id+" skipped: "+r);
+    }
+    return {ordered,skipped};
+  }
+
+  function callMain(entry,reason){
+    if(entry.plugin.Main===undefined)return true;
+    return entry.plugin.Main(entry.info.id,reason,entry.sdk);
+  }
+  // Main(Unload) followed by the plugin's cleanups in reverse; errors are reported, never thrown.
+  // As upstream PluginSystem::Unload, the plugin stays in the active list during Main(Unload) (state "unloading"),
+  // so getPlugin/requireHandle still resolve it; it is removed afterwards. Re-entrant unloads are ignored.
+  function unloadEntry(entry,finalState){
+    if(entry.state==="unloading")return;
+    entry.state="unloading";
+    try{sync(callMain(entry,1),"Main(Unload)");}catch(e){fault(entry,"Unload",e);}
+    const i=active.indexOf(entry);if(i>=0)active.splice(i,1);
+    for(const fn of entry.cleanups.splice(0).reverse()){try{fn();}catch(e){fault(entry,"Dispose",e);}}
+    entry.state=finalState;
+    info(entry.info.name+" has been unloaded");
+  }
+
+  function loadAll(ordered,{makeSdk,onLoaded=null,onFailed=null,isStopped:stopped=isStopped}={}){
+    if(!Array.isArray(ordered)||typeof makeSdk!=="function")throw Error("Invalid loadAll arguments");
+    const halted=()=>typeof stopped==="function"&&stopped()===true;
+    const loaded=[],failed=[];
+    for(const entry of ordered){
+      if(halted())break;
+      if(entry.state!=="registered")continue;
+      const inactive=entry.info.dependencies.find(d=>!active.some(a=>a.info.id===d&&a.state==="active"));
+      if(inactive!==undefined){
+        const reason="dependency not active: "+inactive;
+        entry.state="skipped";pushIncompatible(entry.info.id,entry.info.name,reason,"Load");warn(entry.info.id+" skipped: "+reason);
+        failed.push(entry);
+        if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
+        continue;
+      }
+      let error=null;
+      try{entry.sdk=makeSdk(entry);}catch(e){error=e;}
+      if(!error){
+        // Upstream inserts the plugin into m_plugins before Main(Load), so GetPlugin works during Main.
+        active.push(entry);entry.state="loading";
+        try{
+          const result=callMain(entry,0);
+          if(result&&typeof result.then==="function"){Promise.resolve(result).catch(()=>{});throw Error("Main(Load) must be synchronous");}
+          if(result===false)throw Error("Main returned false");
+        }catch(e){error=e;}
+        if(entry.state!=="loading")break; // unloaded while Main ran (runtime stopped)
+        if(error){warn(entry.info.name+" did not initialize properly, unloading...");unloadEntry(entry,"failed");}
+      }else entry.state="failed";
+      if(error){
+        pushIncompatible(entry.info.id,entry.info.name,"Main(Load) failed: "+msg(error),"Load");
+        fault(entry,"Load",error);failed.push(entry);
+        if(typeof onFailed==="function"){try{onFailed(entry,error);}catch(e){fault(entry,"onFailed",e);}}
+        continue;
+      }
+      entry.state="active";loaded.push(entry);
+      info(entry.info.name+" (version: "+entry.info.version+", author(s): "+entry.info.author+") has been loaded");
+      if(typeof onLoaded==="function"){try{onLoaded(entry);}catch(e){fault(entry,"onLoaded",e);}}
+    }
+    return {loaded,failed};
+  }
+
+  function unloadAll(){
+    for(const entry of active.slice().reverse())unloadEntry(entry,"unloaded");
+  }
+
+  function getPlugin(handle){
+    const entry=active.find(e=>e.info.id===handle);
+    if(entry)return entry;
+    const key=typeof handle==="string"?handle.slice(0,80):typeof handle;
+    if(!warnedHandles.has(key)&&warnedHandles.size<LIMIT){warnedHandles.add(key);warn("Could not find a plugin with handle "+key);}
+    return null;
+  }
+  function requireHandle(handle){
+    const entry=active.find(e=>e.info.id===handle);
+    if(!entry)throw Error("Invalid plugin handle");
+    return entry;
+  }
+
+  // CyberMP reports the game version only after the world loads, so non-independent plugins whose runtime was
+  // unknown at registration are re-checked here and unloaded late (dependents first).
+  function deferRuntimeCheck(evaluate){
+    if(typeof evaluate!=="function")throw Error("Invalid runtime evaluator");
+    const unloaded=[],pending=[];
+    for(const entry of active.slice()){
+      if(!entry.runtimePending||!active.includes(entry))continue;
+      let verdict;
+      try{verdict=evaluateRuntime(evaluate,entry.info.runtime);}
+      catch(e){fault(entry,"Runtime",e);pending.push(entry.info.id);continue;}
+      if(verdict.compatible===null){pending.push(entry.info.id);continue;}
+      entry.runtimePending=false;
+      if(verdict.compatible===true)continue;
+      const victims=new Set([entry.info.id]);
+      for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
+      const reason=entry.info.name+" (version: "+entry.info.version+") is incompatible with the current patch. The requested runtime of the plugin is "+fileStr(entry.info.runtime)+(verdict.reason?" ("+verdict.reason+")":"");
+      for(const a of active.slice().reverse()){
+        if(!victims.has(a.info.id))continue;
+        const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" (incompatible runtime)";
+        warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,"Runtime");unloaded.push(a.info.id);
+      }
+    }
+    return {unloaded,pending};
+  }
+
+  const copyInfo=e=>Object.freeze({...e.info});
+  const loader={
+    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,
+    getActivePlugins:()=>active.map(copyInfo),
+    getIncompatiblePlugins:()=>incompatible.map(r=>({...r})),
+    getRejected:()=>rejected.map(r=>({...r})),
+    snapshot:()=>({side,enabled,ignored:[...ignored],sdk:{current:sdkCurrent,minimum:sdkMinimum},api:{min:apiMin,max:apiMax},
+      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending})),
+      active:active.map(e=>e.info.id),incompatible:incompatible.map(r=>({...r})),rejected:rejected.map(r=>({...r}))}),
+    makeSdkTable:createPluginLoader.makeSdkTable
+  };
+  return Object.freeze(loader);
+}
+Object.defineProperties(createPluginLoader,(()=>{
+  const V1_MEMBERS=["runtime","logger","hooking","gameStates","scripts"];
+  // v1 Sdk table {runtime, logger, hooking, gameStates, scripts} plus MP extras. A function `runtime` becomes a getter,
+  // so the game version can appear after it is resolved.
+  function makeSdkTable({runtime=null,logger,hooking,gameStates,scripts,extras={}}={}){
+    const table={};
+    if(typeof runtime==="function")Object.defineProperty(table,"runtime",{get:runtime,enumerable:true});
+    else Object.defineProperty(table,"runtime",{value:runtime,enumerable:true});
+    for(const [k,v] of [["logger",logger],["hooking",hooking],["gameStates",gameStates],["scripts",scripts]])Object.defineProperty(table,k,{value:v??null,enumerable:true});
+    if(!extras||typeof extras!=="object")throw Error("Invalid Sdk extras");
+    for(const k of Object.keys(extras)){
+      if(V1_MEMBERS.includes(k))throw Error("Sdk extra shadows v1 member: "+k);
+      const d=Object.getOwnPropertyDescriptor(extras,k);
+      Object.defineProperty(table,k,{...d,enumerable:true,configurable:false,...(own(d,"value")?{writable:false}:{})});
+    }
+    return Object.freeze(table);
+  }
+  const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+  return {makeSdkTable:{value:makeSdkTable}};
+})());
+
+// Port of RED4ext StateSystem (src/dll/Systems/StateSystem.cpp) and the game state hooks
+// (src/dll/States/*.cpp). Upstream semantics and where the port adapts them:
+//  - StateSystem::Run walks a list: a callback returning true is erased, false is kept and makes the
+//    pass result false. On an exception upstream logs a warning but never advances the iterator, so the
+//    same callback is re-invoked at once (a callback that always throws loops forever). ADAPTED here: the
+//    callback is kept, the pass moves on and its result is unchanged. Repeated failures of one callback
+//    are reported once until it completes without throwing (no per-frame error spam).
+//  - Unload: upstream keeps a failed plugin's StateItems alive through a shared_ptr. ADAPTED here: the
+//    plugin's callbacks are removed by its unload cleanup (removeEntry), and Add refuses removed entries.
+//  - OnEnter and OnExit run ONE pass each time the engine enters/leaves the state; their pass result
+//    is ignored (States::*::OnEnter/OnExit return the engine's own result). False-returning callbacks
+//    stay in the list but the state is not entered again, so they do not run again.
+//  - OnUpdate: BaseInitialization, Initialization and Shutdown keep the engine in the state while the
+//    pass result is false (status = Initialized) and call OnUpdate again next frame. Running ignores the
+//    result but the engine calls OnUpdate every frame, so the list keeps running until it is empty.
+// CyberMP adaptation: CGameApplication* is replaced by a frozen context and the engine frame loop by a
+// documented tick source. CyberMP lifecycle stages cannot be held back, so a pending update does not
+// delay the next stage: leaving the state stops its updates and runs OnExit.
+//  - client ticks: mp.setTick / mp.clearTick https://docs.cyber.mp/reference/client/api/global/mpclient/#settick
+//  - client stages: mp.game.onTweak/onInit/onGameLoaded https://docs.cyber.mp/guides/client/lifecycle/ (via onStage)
+//  - server ticks: setTimeout chains https://docs.cyber.mp/guides/recipes/hotreload/
+const gameStateClientStages = Object.freeze(['onTweak', 'onInit', 'onGameLoaded']);
+
+function createServerTicks(set = typeof setTimeout === 'function' ? setTimeout : null,
+                           clear = typeof clearTimeout === 'function' ? clearTimeout : null) {
+  if (typeof set !== 'function') return null;
+  return Object.freeze({
+    set(fn) {
+      const id = {timer:null, live:true};
+      const loop = () => {
+        if (!id.live) return;
+        id.timer = set(() => { id.timer = null; if (!id.live) return; try { fn(); } finally { loop(); } }, 16);
+      };
+      loop();
+      return id;
+    },
+    clear(id) {
+      if (!id || !id.live) return;
+      id.live = false;
+      if (id.timer !== null && typeof clear === 'function') clear(id.timer);
+      id.timer = null;
+    }
+  });
+}
+
+function createClientTicks(mp) {
+  if (typeof mp?.setTick !== 'function' || typeof mp?.clearTick !== 'function') return null;
+  return Object.freeze({
+    set: fn => mp.setTick(fn),      // https://docs.cyber.mp/reference/client/api/global/mpclient/#settick
+    clear: id => mp.clearTick(id)   // https://docs.cyber.mp/reference/client/api/global/mpclient/#cleartick
+  });
+}
+
+function createGameStateSystem({side, mp = null, report, deliver = fn => fn(), onStage = null, ticks, values}) {
+  if (side !== 'client' && side !== 'server') throw Error('Invalid runtime side');
+  if (!values || typeof values !== 'object') throw Error('Missing EGameStateType');
+  if (typeof report !== 'function' || typeof deliver !== 'function') throw Error('Invalid state system options');
+  const names = [];
+  for (const [name, value] of Object.entries(values)) names[value] = name;
+  const SHUTDOWN = values.Shutdown, RUNNING = values.Running;
+  if (ticks === undefined) ticks = side === 'client' ? createClientTicks(mp) : createServerTicks();
+  const lists = names.map(() => ({OnEnter:[], OnUpdate:[], OnExit:[]}));
+  const hooked = new Set();
+  const armed = new WeakSet(), removed = new WeakSet(); // entries with an unload cleanup / already unloaded
+  let current = -1, highest = -1, stage = null, frame = 0, stopped = false, shutdownDone = false;
+  let tick = null, tickGeneration = 0;
+  const staleTicks = [];
+  const badFn = fn => typeof fn !== 'function' ||
+    ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'].includes(fn.constructor?.name);
+  const thenable = v => v !== null && (typeof v === 'object' || typeof v === 'function') && typeof v.then === 'function';
+
+  function context(type) {
+    return Object.freeze({state:type, stateName:names[type], side, stage, frame});
+  }
+
+  // StateSystem::Run. Returns the pass result: false if any callback returned false.
+  function run(type, key) {
+    const list = lists[type][key], ctx = context(type);
+    let result = true;
+    for (const item of list.slice()) {
+      if (!list.includes(item)) continue;
+      try {
+        const value = item.fn.call(item.handlers, ctx);
+        if (thenable(value)) {
+          Promise.resolve(value).catch(() => {});
+          throw Error('Game state callbacks must be synchronous');
+        }
+        // Anything but false counts as true (JS callbacks may omit the return; upstream returns bool).
+        item.failing = false;
+        if (value === false) result = false;
+        else list.splice(list.indexOf(item), 1);
+      } catch (error) {
+        // Upstream warns and re-invokes at once; here the callback is kept and the pass moves on.
+        if (!item.failing) report(item.entry, names[type] + '.' + key, error);
+        item.failing = true;
+      }
+    }
+    return result;
+  }
+
+  let tickType = -1;
+  function cancelTick() {
+    tickGeneration++;
+    if (tick === null) return;
+    const id = tick, type = tickType;
+    tick = null;
+    try { ticks.clear(id); } catch (error) {
+      staleTicks.push(id);
+      reportState(type, names[type] + '.clearTick', error);
+    }
+  }
+  // Tick problems are reported to every plugin that still waits for an update of that state.
+  function reportState(type, phase, error) {
+    const owners = new Set(lists[type]?.OnUpdate.map(item => item.entry));
+    for (const owner of owners) report(owner, phase, error);
+  }
+
+  function update(type) {
+    frame++;
+    const done = run(type, 'OnUpdate');
+    return type === RUNNING ? lists[type].OnUpdate.length === 0 : done;
+  }
+
+  function startTicking(type) {
+    if (tick !== null || stopped || !lists[type].OnUpdate.length) return;
+    if (!ticks) { reportState(type, names[type] + '.OnUpdate', side === 'server' ? 'server tick unavailable' : 'CyberMP tick API unavailable'); return; }
+    const token = ++tickGeneration;
+    const onTick = () => {
+      if (token !== tickGeneration) return;
+      deliver(() => {
+        if (token !== tickGeneration || stopped || current !== type) return;
+        if (update(type)) cancelTick();
+      });
+    };
+    try { tick = ticks.set(onTick); tickType = type; } catch (error) {
+      tick = null;
+      reportState(type, names[type] + '.setTick', error);
+    }
+  }
+
+  function leave() {
+    if (current < 0) return;
+    const type = current;
+    cancelTick();
+    current = -1;
+    run(type, 'OnExit'); // One pass; result ignored like States::*::OnExit.
+  }
+
+  function enterNow(type) {
+    if (stopped || type <= highest) return;
+    leave();
+    if (stopped) return;
+    if (type === SHUTDOWN) { runShutdown(); return; }
+    highest = type;
+    current = type;
+    run(type, 'OnEnter'); // One pass; result ignored like States::*::OnEnter.
+    if (stopped || current !== type) return;
+    // Initialization-like states get their first update immediately; Running updates on frames.
+    if (type !== RUNNING && lists[type].OnUpdate.length && update(type)) return;
+    if (current === type) startTicking(type);
+  }
+
+  function runShutdown() {
+    if (shutdownDone) return;
+    shutdownDone = true;
+    leave();
+    highest = current = SHUTDOWN;
+    run(SHUTDOWN, 'OnEnter');
+    frame++;
+    // No frame follows resourceStop: one OnUpdate pass only (upstream would repeat until true).
+    if (lists[SHUTDOWN].OnUpdate.length && !run(SHUTDOWN, 'OnUpdate')) {
+      for (const item of lists[SHUTDOWN].OnUpdate) {
+        report(item.entry, 'Shutdown.OnUpdate', 'No further tick is available during shutdown');
+      }
+    }
+    run(SHUTDOWN, 'OnExit');
+    current = -1;
+  }
+
+  // Unload cleanup: drop every callback of the entry, stop ticking when nothing is left to update.
+  function removeEntry(entry) {
+    if (!entry || typeof entry !== 'object') return 0;
+    removed.add(entry);
+    armed.delete(entry);
+    let count = 0;
+    for (const l of lists) {
+      for (const key of ['OnEnter', 'OnUpdate', 'OnExit']) {
+        const list = l[key];
+        for (let i = list.length - 1; i >= 0; i--) if (list[i].entry === entry) { list.splice(i, 1); count++; }
+      }
+    }
+    if (current >= 0 && tick !== null && !lists[current].OnUpdate.length) cancelTick();
+    return count;
+  }
+
+  function add(entry, type, state) {
+    if (!entry || !entry.info) throw Error('Invalid plugin entry');
+    if (removed.has(entry)) {
+      report(entry, 'GameStates.Add', 'Plugin inactive');
+      return false;
+    }
+    if (!Number.isInteger(type) || !names[type]) {
+      report(entry, 'GameStates.Add', 'State with type ' + String(type) + ' is not handled');
+      return false;
+    }
+    if (!state || typeof state !== 'object') {
+      report(entry, 'GameStates.Add', "The state's address is NULL");
+      return false;
+    }
+    const picked = {};
+    for (const key of ['OnEnter', 'OnUpdate', 'OnExit']) {
+      const fn = state[key];
+      if (fn === undefined || fn === null) continue;
+      if (badFn(fn)) throw Error('Invalid game state callback: ' + key + ' must be synchronous');
+      picked[key] = fn;
+    }
+    const stateName = names[type];
+    if (stopped || shutdownDone || type < highest || (type === highest && type !== current)) {
+      report(entry, stateName + '.Add', 'State already ended; callbacks would never run');
+      return false;
+    }
+    if (picked.OnUpdate && type !== SHUTDOWN && !ticks) {
+      report(entry, stateName + '.Add', side === 'server' ? 'server tick unavailable' : 'CyberMP tick API unavailable');
+      return false;
+    }
+    if (side === 'client' && type !== SHUTDOWN && !hooked.has(type) && type !== current) {
+      if (typeof onStage !== 'function') {
+        report(entry, stateName + '.Add', 'CyberMP lifecycle API unavailable');
+        return false;
+      }
+      try {
+        onStage(gameStateClientStages[type], () => { stage = gameStateClientStages[type]; enter(type); });
+      } catch (error) {
+        report(entry, stateName + '.Add', error);
+        return false;
+      }
+      hooked.add(type);
+    }
+    for (const key of Object.keys(picked)) {
+      lists[type][key].push({entry, handlers:state, fn:picked[key], failing:false});
+    }
+    if (Array.isArray(entry.cleanups) && !armed.has(entry)) {
+      armed.add(entry);
+      entry.cleanups.push(() => removeEntry(entry));
+    }
+    if (picked.OnUpdate && current === type) startTicking(type);
+    return true;
+  }
+
+  function enter(type) {
+    if (!Number.isInteger(type) || !names[type]) throw Error('Invalid game state: ' + type);
+    deliver(() => enterNow(type));
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    cancelTick();
+    for (const id of staleTicks.splice(0)) { try { ticks.clear(id); } catch (_) {} }
+  }
+
+  return Object.freeze({
+    add, enter, removeEntry,
+    // A stage change or stop closes the open state (runs its OnExit once).
+    leaveAll() { leave(); },
+    // resourceStop: close the open state, run Shutdown once, then clear every list (StateSystem::Shutdown).
+    shutdown(nextStage = 'resourceStop') {
+      stage = nextStage;
+      cancelTick();
+      try { runShutdown(); } finally {
+        stop();
+        for (const l of lists) { l.OnEnter.length = 0; l.OnUpdate.length = 0; l.OnExit.length = 0; }
+      }
+    },
+    setStage(name) { stage = typeof name === 'string' ? name : null; },
+    counts() {
+      return {current, currentName:names[current] ?? null, frame, ticking:tick !== null, stopped,
+        states:names.map((name, i) => ({name, onEnter:lists[i].OnEnter.length, onUpdate:lists[i].OnUpdate.length, onExit:lists[i].OnExit.length}))};
+    },
+    stop
+  });
+}
+
+// Adaptation of RED4ext ScriptCompilationSystem (src/dll/Systems/ScriptCompilationSystem.cpp) and
+// v1::Scripts (src/dll/v1/Funcs.cpp). Upstream collects .reds paths per plugin and passes them, with the
+// neverRef/mixedRef type lists, to the redscript compiler at game start. CyberMP has no script compiler:
+// redscripts must be compiled beforehand and shipped as .redscripts files streamed through resource.toml
+// file[] (https://docs.cyber.mp/guides/resources/adding-resource-files/). This registry therefore only
+// attributes precompiled blobs declared in assets.json to plugins and records ref-type annotations for
+// diagnostics and tools/script-report.cjs. Nothing here is passed to a compiler.
+const SCRIPT_REGISTRY_LIMIT = 1024, SCRIPT_REF_TYPE_LIMIT = 4096;
+
+function createScriptRegistry({assets = [], report, logWarn = null}) {
+  if (typeof report !== 'function') throw Error('Invalid script registry options');
+  const assetSet = new Set(Array.from(assets, String));
+  const scripts = []; // {plugin, path}; the same path may be attributed to several plugins, like upstream
+  const neverRef = [], mixedRef = []; // registration order, global (no plugin handle), like upstream
+  const kinds = new Map(); // name -> Set(kind)
+  const views = new Map(); // plugin id -> Set({live}) of forPlugin views
+  const compiled = p => /\.redscripts?$/i.test(p);
+  const warn = (phase, message) => {
+    if (typeof logWarn === 'function') { try { logWarn('[RED4ext-MP] ' + phase + ': ' + message); } catch (_) {} }
+  };
+
+  function normalize(path) {
+    if (typeof path !== 'string' || !path.length || path.length > 512 || path.includes('\0')) return null;
+    return path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, '');
+  }
+
+  // requireActive (optional) throws once the plugin is unloaded; removePlugin(id) also closes every view.
+  function forPlugin(entry, requireActive = null) {
+    if (!entry || !entry.info || typeof entry.info.id !== 'string') throw Error('Invalid plugin entry');
+    if (requireActive !== null && typeof requireActive !== 'function') throw Error('Invalid requireActive');
+    const id = entry.info.id;
+    const view = {live:true};
+    if (!views.has(id)) views.set(id, new Set());
+    views.get(id).add(view);
+    return Object.freeze({
+      // v1 Scripts::Add(handle, path) -> bool. Upstream: false when the path cannot be resolved.
+      Add(handle, path) {
+        if (!view.live) { report(entry, 'Scripts.Add', 'Plugin inactive'); return false; }
+        if (requireActive) {
+          try { requireActive(); } catch (error) { report(entry, 'Scripts.Add', error); return false; }
+        }
+        if (handle !== id) { report(entry, 'Scripts.Add', 'Invalid plugin handle'); return false; }
+        const key = normalize(path);
+        if (key === null) { report(entry, 'Scripts.Add', 'Expected a compiled script path'); return false; }
+        if (/\.reds$/i.test(key)) {
+          report(entry, 'Scripts.Add', 'Compile .reds offline first; CyberMP has no script compiler: ' + key);
+          return false;
+        }
+        if (!key.startsWith('assets/') || key.split('/').some(s => !s || s === '.' || s === '..')) {
+          report(entry, 'Scripts.Add', 'Invalid compiled script path: ' + key);
+          return false;
+        }
+        const declared = compiled(key)
+          ? assetSet.has(key)
+          : [...assetSet].some(p => p.startsWith(key + '/') && compiled(p));
+        if (!declared) {
+          report(entry, 'Scripts.Add', 'Compiled script not declared in assets.json: ' + key);
+          return false;
+        }
+        if (!scripts.some(s => s.plugin === id && s.path === key)) {
+          if (scripts.length >= SCRIPT_REGISTRY_LIMIT) { report(entry, 'Scripts.Add', 'Script registry limit'); return false; }
+          scripts.push(Object.freeze({plugin:id, path:key}));
+        }
+        return true;
+      }
+    });
+  }
+
+  // Upstream appends to a vector and returns true; it does not check conflicts. A name registered as
+  // both kinds is kept in both lists (as upstream would pass it to the compiler), returned as
+  // 'conflict' by GetRefType and flagged by the build-time script report.
+  function registerRef(kind, list, name) {
+    if (typeof name !== 'string' || !name.length || name.length > 256 || !/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)) {
+      warn('Scripts.Register' + (kind === 'neverRef' ? 'NeverRef' : 'MixedRef') + 'Type', 'Invalid type name');
+      return false;
+    }
+    let set = kinds.get(name);
+    if (!set) {
+      if (kinds.size >= SCRIPT_REF_TYPE_LIMIT) { warn('Scripts.RegisterRefType', 'Ref type limit'); return false; }
+      kinds.set(name, set = new Set());
+    }
+    if (!set.has(kind)) {
+      set.add(kind);
+      list.push(name);
+      if (set.size > 1) warn('Scripts.RegisterRefType', name + ' is registered as both neverRef and mixedRef');
+    }
+    return true;
+  }
+
+  const snapshotScripts = () => scripts.map(s => ({plugin:s.plugin, path:s.path}));
+  return Object.freeze({
+    forPlugin,
+    RegisterNeverRefType: name => registerRef('neverRef', neverRef, name),
+    RegisterMixedRefType: name => registerRef('mixedRef', mixedRef, name),
+    GetRefType(name) {
+      const set = kinds.get(name);
+      if (!set) return undefined;
+      return set.size > 1 ? 'conflict' : [...set][0];
+    },
+    List: snapshotScripts,
+    ListByPlugin: id => snapshotScripts().filter(s => s.plugin === id),
+    Snapshot() {
+      return {
+        format:1,
+        scripts:snapshotScripts(),
+        neverRef:[...neverRef],
+        mixedRef:[...mixedRef],
+        conflicts:[...kinds].filter(([, set]) => set.size > 1).map(([name]) => name)
+      };
+    },
+    // Unload cleanup: drops the plugin's scripts and closes the views handed out so far. A later
+    // forPlugin call for the same id (a reload with a fresh entry) gets a new, live view.
+    removePlugin(id) {
+      for (const view of views.get(id) || []) view.live = false;
+      views.delete(id);
+      let removed = 0;
+      for (let i = scripts.length - 1; i >= 0; i--) if (scripts[i].plugin === id) { scripts.splice(i, 1); removed++; }
+      return removed;
+    }
+  });
+}
+
+// Typed game-function call layer over documented CyberMP natives (client only).
+// Source-level adaptation of RED4ext.SDK ExecuteFunction/GetSystem/Variant/TweakDB/SystemUpdate/IGameSystem.
+// Every host access goes through call(); every call site cites its docs.cyber.mp page.
+function createGameNatives({side, mp, report, requireStage, hashing=null, values=null, rtti=null, versionProbes=null, preloadGlobals=[]}) {
+  if (!['client','server'].includes(side)) throw Error('Invalid game natives side');
+  if (typeof report !== 'function' || typeof requireStage !== 'function') throw Error('Invalid game natives wiring');
+  const DOC = Object.freeze({
+    natives:'https://docs.cyber.mp/reference/client/working-with-game-natives/',
+    mpgame:'https://docs.cyber.mp/reference/client/api/global/mpgame/',
+    singleton:'https://docs.cyber.mp/reference/client/api/global/mpgame/#getsingleton',
+    variant:'https://docs.cyber.mp/reference/client/api/global/mpgame/#tovariant',
+    override:'https://docs.cyber.mp/guides/client/overrides/',
+    tweak:'https://docs.cyber.mp/reference/client/api/natives/tweakdb/',
+    setTick:'https://docs.cyber.mp/reference/client/api/global/mpclient/#settick',
+    clearTick:'https://docs.cyber.mp/reference/client/api/global/mpclient/#cleartick',
+    timer:'https://docs.cyber.mp/reference/client/api/global/mpclient/#gettimer',
+    launcher:'https://docs.cyber.mp/reference/client/api/global/mpclient/#getlaunchersettings',
+    launcherJSON:'https://docs.cyber.mp/reference/client/api/global/mpclient/#getlaunchersettingsjson',
+    lifecycle:'https://docs.cyber.mp/guides/client/lifecycle/'
+  });
+  const client = side === 'client';
+  const game = client ? mp?.game : null;
+  const has = (o, n) => typeof o?.[n] === 'function';
+  const hostRef = v => (v !== null && typeof v === 'object') || typeof v === 'function';
+  // The single host access helper. docUrl is attached to the error for diagnostics.
+  function call(owner, name, args, docUrl) {
+    if (typeof owner?.[name] !== 'function') { const e = Error('CyberMP API unavailable: ' + name); e.docUrl = docUrl; throw e; }
+    return owner[name](...args);
+  }
+  const syncResult = (r, what='Async native result not supported') => {
+    if (r && typeof r.then === 'function') { Promise.resolve(r).catch(() => {}); throw Error(what); }
+    return r;
+  };
+  const asyncKinds = ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'];
+  const syncFn = (fn, what) => { if (typeof fn !== 'function' || asyncKinds.includes(fn.constructor?.name)) throw Error('Invalid synchronous ' + what); return fn; };
+  const blocked = new Set(['constructor','prototype','__proto__','__defineGetter__','__defineSetter__','__lookupGetter__','__lookupSetter__']);
+  const nativeName = n => {
+    if (typeof n !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(n) || blocked.has(n)) throw Error('Invalid native name');
+    return n;
+  };
+  const idString = v => { if (typeof v !== 'string' || !v.length || v.length > 256) throw Error('Expected TweakDB record path'); return v; };
+  const preload = new Set(Array.isArray(preloadGlobals) ? preloadGlobals.filter(n => { try { return nativeName(n); } catch (_) { return false; } }) : []);
+  const LOADED = ['onGameLoaded'], INIT = ['onInit','onGameLoaded'], TWEAK = ['onTweak','onInit','onGameLoaded'];
+
+  // RED4ext.SDK include/RED4ext/SystemUpdate.hpp, copied value for value.
+  const UpdateTickGroup = Object.freeze({FrameBegin:0,Multiplayer_UpdateStateSnapshots:1,EntityUpdateState:2,PreBuckets:3,Buckets:4,PostBuckets:5,CameraUpdate:6,PlayerAimUpdate:7,PostPlayerAimUpdate:8,MappinsUpdate:9,BlackboardCallbacks_SecondPass:10,PreRenderUpdate:11,Multiplayer_CaptureStateSnapshots:12,Unknown:13});
+  const UpdateBucketEnum = Object.freeze({Vehicle:0,Character:1,AttachedObject:2,BucketCount:3});
+  const UpdateBucketMask = Object.freeze({Vehicle:1,Character:2,AttachedObject:4,Everything:7});
+  const UpdateBucketStage = Object.freeze({Entities_PreTick:0,Entities_ServiceEvents:1,PrePhysicsTick:2,UpdateTransformPrePhysics:3,PhysicsFlushBufferedState:4,PhysicsExecuteAsyncQueries:5,PostPhysicsSyncResults:6,UpdateTransformPostPhysics:7,AnimationUpdate:8,PostPhysicsTick:9,Entities_PostTick:10,Entities_PostServiceEvents:11,Unknown:12});
+
+  // RED4ext.SDK include/RED4ext/Api/v1/Runtime.hpp, copied value for value.
+  const fv = (major, minor, build, revision) => Object.freeze({major, minor, build, revision});
+  const RUNTIME = Object.freeze({
+    '1.50':fv(3,0,58,35694),'1.50 hotfix 1':fv(3,0,58,60196),'1.50 hotfix 2':fv(3,0,58,63411),
+    '1.52':fv(3,0,59,40169),'1.52 hotfix 1':fv(3,0,60,1056),'1.60':fv(3,0,64,38113),
+    '1.61':fv(3,0,66,28510),'1.61 hotfix 1':fv(3,0,68,49653),'1.62':fv(3,0,70,58535),
+    '1.62 hotfix 1':fv(3,0,71,13361),'1.63':fv(3,0,72,45053),'1.63 hotfix 1':fv(3,0,72,54038),
+    '2.00':fv(3,0,74,53121),'2.01':fv(3,0,74,63017),'2.02':fv(3,0,75,25522),'2.10':fv(3,0,76,4238),
+    '2.11':fv(3,0,76,41558),'2.12':fv(3,0,76,55031),'2.12 hotfix 1':fv(3,0,76,64179),'2.13':fv(3,0,77,64623),
+    '2.20':fv(3,0,78,41888),'2.21':fv(3,0,78,57301),'2.30':fv(3,0,80,33925),'2.31':fv(3,0,80,51928),
+    '2.50':fv(3,0,88,46235)
+  });
+  const RUNTIME_2_50 = RUNTIME['2.50'];
+  const INDEPENDENT = fv(65535,65535,65535,65535);
+  const fileParts = v => {
+    if (!v || typeof v !== 'object') throw Error('Invalid FileVer');
+    const p = [v.major, v.minor, v.build, v.revision];
+    if (p.some(x => !Number.isInteger(x) || x < 0 || x > 65535)) throw Error('Invalid FileVer');
+    return p;
+  };
+  const compareFile = (a, b) => { const x = fileParts(a), y = fileParts(b); for (let i = 0; i < 4; i++) if (x[i] !== y[i]) return Math.sign(x[i] - y[i]); return 0; };
+
+  // Patch strings such as "2.21", "v2.5", "1.63 Hotfix 1". Anything else is unknown, never guessed.
+  function parsePatch(raw) {
+    if (typeof raw !== 'string' || raw.length > 64) return null;
+    const m = /^\s*v?(\d)\.(\d{1,2})(?:\s*(?:hotfix|hf)\s*([1-9]))?\s*$/i.exec(raw);
+    if (!m) return null;
+    const minor = m[2].length === 1 ? m[2] + '0' : m[2];
+    return {patch:m[1] + '.' + minor, hotfix:m[3] ? +m[3] : 0};
+  }
+  function lookupRuntime(p) {
+    const key = p.patch + (p.hotfix ? ' hotfix ' + p.hotfix : '');
+    if (has(values, 'FindRuntimeByPatch')) {
+      const r = values.FindRuntimeByPatch(key);
+      const f = r && typeof r === 'object' && 'fileVer' in r ? r.fileVer : r;
+      if (!f) return null;
+      try { fileParts(f); return fv(f.major, f.minor, f.build, f.revision); } catch (_) { return null; }
+    }
+    return Object.prototype.hasOwnProperty.call(RUNTIME, key) ? RUNTIME[key] : null;
+  }
+  // Runtime.hpp comment: "1.03 -> 1.0.3, 1.10 -> 1.1.0". Hotfix product versions are not documented -> null.
+  function semverOf(p) {
+    if (!p || p.hotfix) return null;
+    const [maj, min] = p.patch.split('.');
+    return Object.freeze({major:+maj, minor:+min[0], patch:+min[1], prerelease:Object.freeze({type:0, number:0})});
+  }
+
+  let stopped = false;
+  let version = null, versionStatus = client ? 'unresolved' : 'unavailable';
+  const probes = (Array.isArray(versionProbes) && versionProbes.length ? versionProbes : [['GetSystemRequestsHandler','GetGameVersion']])
+    .map(p => Object.freeze(Array.from(p, nativeName)));
+  const gameVersion = Object.freeze({
+    get: () => version,
+    status: () => versionStatus,
+    resolve() {
+      if (!client) return null; // The server has no game process.
+      if (version) return version;
+      requireStage(LOADED);
+      let raw = null;
+      for (const chain of probes) {
+        try {
+          // Host-gated: a game script method reached through the documented generic native access
+          // (https://docs.cyber.mp/reference/client/working-with-game-natives/), not a CyberMP-specific API; CyberMP's
+          // page for extended__inkISystemRequestsHandler lists only StartMainMenu. Missing/failing -> status 'failed'.
+          let owner = game?.ScriptGameInstance;
+          for (const step of chain) owner = syncResult(call(owner, step, [], DOC.natives));
+          if (typeof owner === 'string' && owner.length && owner.length <= 64) { raw = owner; break; }
+        } catch (_) { /* probe missing or failed: try the next one */ }
+      }
+      if (raw === null) { versionStatus = 'failed'; return null; }
+      const p = parsePatch(raw);
+      version = Object.freeze({raw, patch:p ? p.patch + (p.hotfix ? ' hotfix ' + p.hotfix : '') : null, fileVer:p ? lookupRuntime(p) : null, semver:semverOf(p)});
+      versionStatus = 'resolved';
+      return version;
+    },
+    // PluginSystem.cpp: INDEPENDENT skips the check, otherwise the plugin runtime must equal the image FileVer.
+    // App.cpp refuses games below RUNTIME_VERSION_2_50; CyberMP keeps loading INDEPENDENT plugins (adapted).
+    evaluate(pluginRuntime) {
+      fileParts(pluginRuntime);
+      if (compareFile(pluginRuntime, INDEPENDENT) === 0) return Object.freeze({compatible:true, reason:'runtime independent'});
+      if (!version || !version.fileVer) return Object.freeze({compatible:null, reason:'game version unknown'});
+      if (compareFile(version.fileVer, RUNTIME_2_50) < 0) return Object.freeze({compatible:false, reason:'game below 2.50'});
+      return compareFile(pluginRuntime, version.fileVer) === 0
+        ? Object.freeze({compatible:true, reason:'runtime matches game'})
+        : Object.freeze({compatible:false, reason:'runtime does not match game'});
+    },
+    // v1 Sdk::runtime shape (const SemVer*); core.js returns it as sdk.runtimeVersion.
+    sdkRuntimeSemVer: () => version ? version.semver : null,
+    RUNTIME, RUNTIME_VERSION_2_50:RUNTIME_2_50, RUNTIME_VERSION_INDEPENDENT:INDEPENDENT, parsePatch
+  });
+
+  const capabilities = Object.freeze({
+    gameCalls: client && hostRef(game),
+    scriptGameInstance: client && hostRef(game?.ScriptGameInstance),
+    variants: client && has(game, 'toVariant') && has(game, 'fromVariant'),
+    localVariants: !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
+    nativeFunctionBinding: client && has(game, 'override'),
+    systemUpdate: client && has(mp, 'setTick') && has(mp, 'clearTick'),
+    launchParameters: client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
+    tweakDB: client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
+    gameVersion: client ? 'deferred' : false
+  });
+
+  // Cleanup tracking: a manual unregister also removes its entry from entry.cleanups.
+  const track = (entry, fn) => {
+    const cleanup = () => fn();
+    entry.cleanups.push(cleanup);
+    return () => { const i = entry.cleanups.indexOf(cleanup); if (i >= 0) entry.cleanups.splice(i, 1); return fn(); };
+  };
+
+  // ---- SystemUpdate: one mp.setTick per runtime drives every registration. ----
+  const UPDATE_LIMIT = 512, UPDATE_LIMIT_PER_PLUGIN = 128;
+  const perPlugin = new WeakMap();
+  const updates = new Set();
+  let tickId = null, frame = 0, lastTimer = null, serial = 0;
+  function startTick() {
+    if (tickId !== null) return;
+    frame = 0; lastTimer = null;
+    // https://docs.cyber.mp/reference/client/api/global/mpclient/#settick
+    tickId = call(mp, 'setTick', [onTick], DOC.setTick);
+  }
+  function stopTick() {
+    if (tickId === null) return;
+    const id = tickId; tickId = null;
+    // https://docs.cyber.mp/reference/client/api/global/mpclient/#cleartick
+    call(mp, 'clearTick', [id], DOC.clearTick);
+  }
+  const order = (a, b) => a.group - b.group || a.stage - b.stage || a.bucket - b.bucket || a.serial - b.serial;
+  function onTick() {
+    if (stopped || !updates.size) return;
+    frame++;
+    let deltaMs = null;
+    if (has(mp, 'getTimer')) {
+      // https://docs.cyber.mp/reference/client/api/global/mpclient/#gettimer
+      const now = call(mp, 'getTimer', [], DOC.timer);
+      if (typeof now === 'number' && Number.isFinite(now)) { deltaMs = lastTimer === null ? null : now - lastTimer; lastTimer = now; }
+    }
+    for (const r of [...updates].sort(order)) {
+      if (!updates.has(r) || stopped) continue;
+      const info = r.bucket < 0 ? Object.freeze({frame, deltaMs}) : Object.freeze({frame, deltaMs, bucket:r.bucket, stage:r.stage});
+      try { syncResult(r.fn(info), 'Async SystemUpdate callback not supported'); }
+      catch (e) { report(r.entry, 'SystemUpdate', e); }
+    }
+  }
+  function addUpdate(entry, spec, fn) {
+    syncFn(fn, 'SystemUpdate callback');
+    const base = {entry, fn, serial:++serial};
+    let regs;
+    if (Number.isInteger(spec)) {
+      if (spec < 0 || spec >= UpdateTickGroup.Unknown) throw Error('Invalid UpdateTickGroup');
+      regs = [{...base, group:spec, stage:-1, bucket:-1}];
+    } else if (spec && typeof spec === 'object' && Number.isInteger(spec.buckets) && Number.isInteger(spec.stage)) {
+      if (spec.buckets < 1 || spec.buckets > UpdateBucketMask.Everything) throw Error('Invalid UpdateBucketMask');
+      if (spec.stage < 0 || spec.stage >= UpdateBucketStage.Unknown) throw Error('Invalid UpdateBucketStage');
+      regs = [0, 1, 2].filter(b => spec.buckets & (1 << b)).map(b => ({...base, group:UpdateTickGroup.Buckets, stage:spec.stage, bucket:b}));
+    } else throw Error('Expected UpdateTickGroup or {buckets, stage}');
+    const mine = perPlugin.get(entry) || 0;
+    if (updates.size + regs.length > UPDATE_LIMIT) throw Error('SystemUpdate registration limit');
+    if (mine + regs.length > UPDATE_LIMIT_PER_PLUGIN) throw Error('SystemUpdate per-plugin registration limit');
+    for (const r of regs) updates.add(r);
+    try { startTick(); } catch (e) { for (const r of regs) updates.delete(r); throw e; }
+    perPlugin.set(entry, mine + regs.length);
+    let live = true;
+    return track(entry, () => {
+      if (!live) return false;
+      live = false;
+      for (const r of regs) updates.delete(r);
+      perPlugin.set(entry, Math.max(0, (perPlugin.get(entry) || 0) - regs.length));
+      if (!updates.size) stopTick();
+      return true;
+    });
+  }
+
+  // ---- Native function binding over mp.game.override; slots stay inert after unload. ----
+  const slots = new Map();
+  function bindSlot(entry, key, cls, method, binding, installOverride, onStage) {
+    let slot = slots.get(key);
+    if (slot?.binding) throw Error('Native function already registered: ' + cls + '.' + method);
+    const fresh = !slot;
+    if (fresh) { slot = {binding:null, installed:false, remove:null, dequeue:null}; slots.set(key, slot); }
+    slot.binding = binding;
+    const unbind = () => {
+      if (slot.binding !== binding) return false;
+      slot.binding = null;
+      if (typeof slot.remove === 'function') { const r = slot.remove; slot.remove = null; if (slots.get(key) === slot) slots.delete(key); r(); }
+      else if (!slot.installed) {
+        if (typeof slot.dequeue === 'function') { const d = slot.dequeue; slot.dequeue = null; d(); }
+        if (slots.get(key) === slot) slots.delete(key);
+      }
+      return true;
+    };
+    if (!fresh) return track(entry, unbind);
+    const callback = (...args) => {
+      const b = slot.binding;
+      if (!stopped && b) return b(args);
+      const wrapped = args.pop();
+      if (typeof wrapped !== 'function') throw Error('Missing wrapped method');
+      return wrapped(...(binding.isStatic ? args : args.slice(1)));
+    };
+    if (typeof installOverride === 'function') {
+      try {
+        const r = installOverride(entry, cls, method, callback);
+        slot.installed = true;
+        if (typeof r === 'function') slot.remove = r;
+      } catch (e) { slots.delete(key); throw e; }
+    } else {
+      const install = () => {
+        slot.dequeue = null;
+        if (!slot.binding || stopped) { if (!slot.installed && slots.get(key) === slot) slots.delete(key); return; }
+        // https://docs.cyber.mp/guides/client/overrides/ (register in onInit)
+        call(game, 'override', [cls, method, callback], DOC.override);
+        slot.installed = true;
+      };
+      let ready = false;
+      try { requireStage(INIT); ready = true; } catch (_) { /* defer to onInit */ }
+      try {
+        if (ready) install();
+        else if (typeof onStage === 'function') { const d = onStage('onInit', install); if (typeof d === 'function') slot.dequeue = d; }
+        else throw Error('CyberMP API unavailable: onInit');
+      } catch (e) { slots.delete(key); throw e; }
+    }
+    return track(entry, unbind);
+  }
+
+  const clientOnly = () => { throw Error('Game natives are client-only'); };
+  const localVariants = new WeakSet();
+  // Plain-data copy taken before validation, so the validated value is exactly what gets frozen.
+  // Rejects accessors, functions, symbols, undefined, bigint, non-finite numbers, non-plain prototypes, holes and cycles.
+  function plainCopy(v, depth = 0, path = new Set()) {
+    const bad = () => { throw Error('Local variant value must be plain data'); };
+    if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : bad();
+    if (typeof v !== 'object' || depth > 32 || path.has(v)) bad();
+    const isArray = Array.isArray(v);
+    const proto = Object.getPrototypeOf(v);
+    if (!isArray && proto !== null && Object.getPrototypeOf(proto) !== null) bad();
+    const keys = Reflect.ownKeys(v);
+    if (keys.length > 4097) bad();
+    path.add(v);
+    const out = isArray ? [] : {};
+    for (const k of keys) {
+      if (typeof k !== 'string') bad();
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      if (!d || !('value' in d)) bad();
+      if (isArray && k === 'length') continue;
+      if (!d.enumerable || blocked.has(k) || (isArray && !/^(0|[1-9][0-9]*)$/.test(k))) bad();
+      Object.defineProperty(out, k, {value:plainCopy(d.value, depth + 1, path), enumerable:true, writable:true, configurable:true});
+    }
+    if (isArray && Object.keys(out).length !== out.length) bad();
+    path.delete(v);
+    return out;
+  }
+  function makeLocalVariant(typeName, input) {
+    if (typeof typeName !== 'string' || !typeName.length || typeName.length > 140) throw Error('Invalid type name');
+    if (!rtti) throw Error('Local RTTI unavailable');
+    const deepFreeze = o => { if (o && typeof o === 'object') { for (const v of Object.values(o)) deepFreeze(v); Object.freeze(o); } return o; };
+    const value = deepFreeze(plainCopy(input)); // frozen before validation: the validated value is the stored value
+    let ok;
+    if (has(rtti, 'GetType')) {
+      const t = rtti.GetType(typeName);
+      ok = has(t, 'IsValid') ? t.IsValid(value) === true : has(rtti, 'Validate') ? rtti.Validate(typeName, value) === true : null;
+    } else if (has(rtti, 'Validate')) ok = rtti.Validate(typeName, value) === true;
+    if (ok === null || ok === undefined) throw Error('Local RTTI unavailable');
+    if (!ok) throw Error('Invalid value for ' + typeName);
+    const v = Object.freeze({typeName, value, local:true});
+    localVariants.add(v);
+    return v;
+  }
+  const recordBaseHash = typeName => {
+    if (typeof typeName !== 'string' || !typeName.length || typeName.length > 256) throw Error('Invalid record type name');
+    if (!has(hashing, 'Murmur3_32')) throw Error('Hashing unavailable');
+    return hashing.Murmur3_32(typeName); // TweakDB-inl.hpp: CreateTDBRecord(aBaseMurmur3 = Murmur3 of record type name).
+  };
+  const undocumented = ['AddQuery','ReplaceQuery','HasQuery','AddFlat','AddFlats','RemoveFlat','RemoveRecord','CreateFlatValue','GetDefaultFlatValue','AddGroupTag','ReplaceGroupTag','HasGroupTag'];
+  const SAVE_HOOKS = ['OnGameSave','OnGameLoad','OnGamePaused','OnGameResumed','OnStreamingWorldLoaded','OnBeforeGameSave','OnAfterGameSave','OnGameRestored','OnGamePrepared','IsSavingLocked'];
+  const SYSTEM_HOOKS = ['OnInitialize','OnWorldAttached','OnAfterWorldAttach','OnBeforeWorldDetach','OnWorldDetached','OnAfterWorldDetach','OnUninitialize','OnUpdate'];
+  const updateConstants = {UpdateTickGroup, UpdateBucketEnum, UpdateBucketMask, UpdateBucketStage};
+
+  function serverFacade(entry, requireActive) {
+    const deny = () => { requireActive(); clientOnly(); };
+    const tweak = {Get:deny, RecordBaseHash:n => { requireActive(); return recordBaseHash(n); }};
+    for (const n of ['GetFlatValue','GetValue','TryGetValue','GetRecord','TryGetRecord','GetRecordsByType','Query','TryQuery','CreateRecord','UpdateRecord','SetFlat','SetFlats','SetFlatNoUpdate']) tweak[n] = deny;
+    for (const n of undocumented) tweak[n] = () => { throw Error('TweakDB.' + n + ' unavailable: not documented by CyberMP'); };
+    const launch = () => { throw Error('LaunchParameters are client-only on CyberMP'); };
+    return Object.freeze({
+      side, capabilities,
+      ExecuteGlobalFunction:deny, ExecuteFunction:deny, GetClass:deny, New:deny,
+      ScriptGameInstance:Object.freeze({Get:deny, GetSystem:deny, GetSingleton:deny}),
+      Variant:Object.freeze({ToVariant:deny, FromVariant:deny,
+        Local:(t, v) => { requireActive(); return makeLocalVariant(t, v); },
+        IsLocal:v => localVariants.has(v),
+        Extract:v => { requireActive(); if (localVariants.has(v)) return v.value; clientOnly(); }}),
+      RegisterNativeFunction:deny, RegisterClassFunction:deny,
+      SystemUpdate:Object.freeze({...updateConstants, Register:deny}),
+      GameSystem:Object.freeze({Define:deny}),
+      LaunchParameters:Object.freeze({Get:launch, Has:launch, GetValue:launch}),
+      TweakDB:Object.freeze(tweak),
+      gameVersion
+    });
+  }
+
+  function forPlugin(entry, requireActive, opts = {}) {
+    if (!entry || !Array.isArray(entry.cleanups) || typeof requireActive !== 'function') throw Error('Invalid plugin entry');
+    if (!client) return serverFacade(entry, requireActive);
+    const live = () => { requireActive(); if (stopped) throw Error('Game natives stopped'); };
+    const gate = list => { live(); requireStage(list); };
+    const onStage = opts.onStage, installOverride = opts.installOverride;
+
+    // NativeDB globals start with an uppercase letter; the lowercase CyberMP helpers (override, observe*, onInit,
+    // onTweak, toVariant, getSingleton, ...) and the namespace members below are not globals and stay behind their own APIs.
+    const notGlobals = new Set(['ScriptGameInstance','TweakDB']);
+    function ExecuteGlobalFunction(name, ...args) {
+      live(); nativeName(name);
+      if (!/^[A-Z]/.test(name) || notGlobals.has(name)) throw Error('Not a NativeDB global function: ' + name);
+      if (!preload.has(name)) requireStage(LOADED);
+      // Globals named as in NativeDB: https://docs.cyber.mp/reference/client/api/global/mpgame/
+      return syncResult(call(game, name, args, DOC.mpgame));
+    }
+    function ExecuteFunction(target, name, ...args) {
+      gate(LOADED); nativeName(name);
+      // Static calls through mp.game.<Class> are not documented by CyberMP: blocked.
+      if (typeof target === 'string') throw Error('ExecuteFunction(className) unavailable: static class calls not documented by CyberMP');
+      if (!hostRef(target)) throw Error('Expected host object');
+      if (target === game) throw Error('Use ExecuteGlobalFunction for mp.game members');
+      // Instance methods on host objects (e.g. player.GetEntityID()): https://docs.cyber.mp/reference/client/working-with-game-natives/
+      return syncResult(call(target, name, args, DOC.natives));
+    }
+    // JS constructors and class objects under mp.game are not documented by CyberMP: blocked, never guessed.
+    function GetClass() { live(); throw Error('GetClass unavailable: not documented by CyberMP'); }
+    function New() { live(); throw Error('New unavailable: not documented by CyberMP'); }
+    const sgi = Object.freeze({
+      Get() {
+        gate(LOADED);
+        const s = game?.ScriptGameInstance; // https://docs.cyber.mp/reference/client/api/global/mpgame/
+        if (!hostRef(s)) throw Error('CyberMP API unavailable: ScriptGameInstance');
+        return s;
+      },
+      GetSystem(name) {
+        gate(LOADED); nativeName(name);
+        const s = game?.ScriptGameInstance;
+        // ScriptGameInstance.Get<Name>(): https://docs.cyber.mp/reference/client/working-with-game-natives/
+        // No getSingleton fallback: a class singleton is not a GameInstance system (use GetSingleton explicitly).
+        return syncResult(call(s, 'Get' + name, [], DOC.natives));
+      },
+      GetSingleton(name) {
+        gate(INIT); nativeName(name);
+        // https://docs.cyber.mp/reference/client/api/global/mpgame/#getsingleton
+        return syncResult(call(game, 'getSingleton', [name], DOC.singleton));
+      }
+    });
+    const variant = Object.freeze({
+      ToVariant(value, typeName) {
+        gate(TWEAK);
+        if (typeof typeName !== 'string' || !typeName.length || typeName.length > 140) throw Error('Invalid type name');
+        // https://docs.cyber.mp/reference/client/api/global/mpgame/#tovariant
+        return call(game, 'toVariant', [value, typeName], DOC.variant);
+      },
+      FromVariant(v) {
+        gate(TWEAK);
+        if (localVariants.has(v)) throw Error('Local variant is not an engine Variant');
+        // https://docs.cyber.mp/reference/client/api/global/mpgame/#tovariant
+        return call(game, 'fromVariant', [v], DOC.variant);
+      },
+      Local(typeName, value) { live(); return makeLocalVariant(typeName, value); },
+      IsLocal: v => localVariants.has(v),
+      Extract(v) { live(); return localVariants.has(v) ? v.value : variant.FromVariant(v); }
+    });
+
+    function register(spec, isStaticDefault) {
+      live();
+      if (!spec || typeof spec !== 'object') throw Error('Invalid native function spec');
+      const cls = nativeName(spec.className);
+      const method = spec.methodName;
+      if (typeof method !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}(;[A-Za-z0-9_.:]{1,128})?$/.test(method) || blocked.has(method)) throw Error('Invalid native name');
+      const isStatic = spec.static === undefined ? isStaticDefault : spec.static;
+      if (typeof isStatic !== 'boolean') throw Error('static must be boolean');
+      const impl = syncFn(spec.impl, 'native function');
+      const params = spec.params === undefined ? null : spec.params;
+      if (params !== null && (!Array.isArray(params) || params.length > 32 || params.some(p => typeof p !== 'string' || !p.length))) throw Error('Invalid params');
+      const outParams = spec.outParams ?? 0;
+      if (!Number.isInteger(outParams) || outParams < 0 || outParams > 16) throw Error('Invalid outParams');
+      const returnType = spec.returnType ?? null;
+      if (returnType !== null && (typeof returnType !== 'string' || !returnType.length)) throw Error('Invalid returnType');
+      if (returnType !== null && !rtti) throw Error('Local RTTI unavailable');
+      const callStub = spec.callStub === true;
+      if (!installOverride && !capabilities.nativeFunctionBinding) throw Error('CyberMP API unavailable: override');
+      const check = (value) => {
+        if (returnType === null) return value;
+        const result = outParams ? (Array.isArray(value) && value.length === outParams + 1 ? value[0] : undefined) : value;
+        if (outParams && result === undefined) throw Error('Native function must return [result, ...outs]');
+        makeLocalVariant(returnType, result);
+        return value;
+      };
+      const binding = args => {
+        try {
+          const wrapped = args.pop();
+          const self = isStatic ? undefined : args.shift();
+          if (params && args.length !== params.length) throw Error('Native function argument count mismatch');
+          if (callStub) {
+            if (typeof wrapped !== 'function') throw Error('Missing wrapped method');
+            wrapped(...args);
+          }
+          const value = syncResult(isStatic ? impl(...args) : impl(self, ...args), 'Async native function not supported');
+          return check(value);
+        } catch (e) { report(entry, 'NativeFunction', e); throw e; }
+      };
+      binding.isStatic = isStatic;
+      return bindSlot(entry, JSON.stringify([cls, method]), cls, method, binding, installOverride, onStage);
+    }
+
+    const systemUpdate = Object.freeze({...updateConstants, Register(spec, fn) { live(); return addUpdate(entry, spec, fn); }});
+
+    function DefineGameSystem(def) {
+      live();
+      if (!def || typeof def !== 'object') throw Error('Invalid IGameSystem definition');
+      for (const k of Object.keys(def)) {
+        if (SAVE_HOOKS.includes(k)) throw Error('IGameSystem save/pause hooks unavailable on CyberMP');
+        if (!SYSTEM_HOOKS.includes(k) && k !== 'tickGroup') throw Error('Unknown IGameSystem member: ' + k);
+      }
+      const hooks = {};
+      for (const k of SYSTEM_HOOKS) if (def[k] !== undefined) hooks[k] = syncFn(def[k], 'IGameSystem.' + k);
+      const tickGroup = def.tickGroup ?? UpdateTickGroup.FrameBegin;
+      if (hooks.OnUpdate && !Number.isInteger(tickGroup)) throw Error('Invalid UpdateTickGroup');
+      if (hooks.OnUpdate && !capabilities.systemUpdate) throw Error('CyberMP API unavailable: setTick');
+      if (typeof onStage !== 'function') throw Error('Game stage registration unavailable');
+      const invoke = k => {
+        try { syncResult(hooks[k]?.call(def), 'IGameSystem callbacks must be synchronous'); return true; }
+        catch (e) { report(entry, 'GameSystem.' + k, e); return false; }
+      };
+      let initialized = false, attached = false, offUpdate = null, gone = false;
+      const dequeue = [];
+      const alive = () => { if (gone || stopped) return false; try { requireActive(); return true; } catch (_) { return false; } };
+      const onInitialize = () => { if (alive()) initialized = invoke('OnInitialize'); };
+      const onAttach = () => {
+        if (!alive()) return;
+        attached = true;
+        if (!invoke('OnWorldAttached')) return;
+        invoke('OnAfterWorldAttach');
+        if (hooks.OnUpdate && alive()) {
+          try { offUpdate = addUpdate(entry, tickGroup, info => hooks.OnUpdate.call(def, info)); }
+          catch (e) { report(entry, 'GameSystem.OnUpdate', e); }
+        }
+      };
+      // Cleanups run in reverse: detach before uninitialize (plugin unload / resourceStop).
+      entry.cleanups.push(() => { if (initialized) { initialized = false; invoke('OnUninitialize'); } });
+      entry.cleanups.push(() => {
+        gone = true;
+        for (const d of dequeue.splice(0)) { try { d(); } catch (_) {} }
+        if (offUpdate) { const off = offUpdate; offUpdate = null; off(); }
+        if (!attached) return;
+        attached = false;
+        invoke('OnBeforeWorldDetach'); invoke('OnWorldDetached'); invoke('OnAfterWorldDetach');
+      });
+      // Lifecycle stages: https://docs.cyber.mp/guides/client/lifecycle/
+      // A stage already reached runs now (core queueStage throws "Stage already dispatched"); a later one is queued.
+      const schedule = (stage, reached, fn) => {
+        let now = false;
+        try { requireStage(reached); now = true; } catch (_) { /* not reached yet: queue */ }
+        if (now) { fn(); return; }
+        const d = onStage(stage, fn);
+        if (typeof d === 'function') dequeue.push(d);
+      };
+      try {
+        schedule('onInit', INIT, onInitialize);
+        schedule('onGameLoaded', LOADED, onAttach);
+      } catch (e) {
+        gone = true;
+        for (const d of dequeue.splice(0)) { try { d(); } catch (_) {} }
+        throw e;
+      }
+      return true;
+    }
+
+    function readLauncher() {
+      live();
+      let text;
+      if (has(mp, 'getLauncherSettings')) {
+        // https://docs.cyber.mp/reference/client/api/global/mpclient/#getlaunchersettings
+        const v = call(mp, 'getLauncherSettings', [], DOC.launcher);
+        text = JSON.stringify(v === undefined ? null : v);
+      } else {
+        // https://docs.cyber.mp/reference/client/api/global/mpclient/#getlaunchersettingsjson
+        text = call(mp, 'getLauncherSettingsJSON', [], DOC.launcherJSON);
+        if (typeof text !== 'string') throw Error('Invalid launcher settings');
+      }
+      if (typeof text !== 'string' || text.length > 65536) throw Error('Launcher settings exceed 64 KiB');
+      const freeze = o => { if (o && typeof o === 'object') { for (const v of Object.values(o)) freeze(v); Object.freeze(o); } return o; };
+      return freeze(JSON.parse(text));
+    }
+    const launchKey = k => { if (typeof k !== 'string' || !k.length || k.length > 128) throw Error('Invalid launch parameter key'); return k; };
+    const launchParameters = Object.freeze({
+      Get: readLauncher,
+      Has(key) { launchKey(key); const s = readLauncher(); return !!s && typeof s === 'object' && Object.prototype.hasOwnProperty.call(s, key); },
+      GetValue(key) { launchKey(key); const s = readLauncher(); return s && typeof s === 'object' && Object.prototype.hasOwnProperty.call(s, key) ? s[key] : undefined; }
+    });
+
+    const tdb = () => game?.TweakDB;
+    // All TweakDB members: https://docs.cyber.mp/reference/client/api/natives/tweakdb/
+    const tweakCall = (method, args) => { gate(TWEAK); idString(args[0]); return syncResult(call(tdb(), method, args, DOC.tweak)); };
+    const tryCall = (method, id) => {
+      gate(TWEAK); idString(id);
+      if (!has(tdb(), method)) throw Error('CyberMP API unavailable: ' + method);
+      try { const value = syncResult(call(tdb(), method, [id], DOC.tweak)); return Object.freeze({ok:value !== null && value !== undefined, value:value ?? null}); }
+      catch (_) { return Object.freeze({ok:false, value:null}); }
+    };
+    const tweak = {
+      GetFlatValue: id => tweakCall('getFlat', [id]),
+      GetValue: id => tweakCall('getFlat', [id]),
+      TryGetValue: id => tryCall('getFlat', id),
+      GetRecord: id => tweakCall('getRecord', [id]),
+      TryGetRecord: id => tryCall('getRecord', id),
+      GetRecordsByType: typeName => tweakCall('getRecords', [typeName]),
+      Query: id => tweakCall('query', [id]),
+      TryQuery: id => tryCall('query', id),
+      CreateRecord(id, typeOrValue) { if (typeof typeOrValue !== 'string' || !typeOrValue.length) throw Error('Expected record type or source path'); return tweakCall('createRecord', [id, typeOrValue]); },
+      UpdateRecord: id => tweakCall('updateRecord', [id]),
+      SetFlat: (id, value) => tweakCall('setFlat', [id, value]),
+      SetFlats(id, list) { if (!Array.isArray(list)) throw Error('Expected array for setFlats'); return tweakCall('setFlats', [id, list]); },
+      SetFlatNoUpdate: (id, value) => tweakCall('setFlatNoUpdate', [id, value]),
+      RecordBaseHash: n => { live(); return recordBaseHash(n); }
+    };
+    for (const n of undocumented) tweak[n] = () => { throw Error('TweakDB.' + n + ' unavailable: not documented by CyberMP'); };
+    tweak.Get = () => { gate(TWEAK); if (!hostRef(tdb())) throw Error('CyberMP API unavailable: TweakDB'); return frozenTweak; };
+    const frozenTweak = Object.freeze(tweak);
+
+    return Object.freeze({
+      side, capabilities,
+      ExecuteGlobalFunction, ExecuteFunction, GetClass, New,
+      ScriptGameInstance:sgi, Variant:variant,
+      RegisterNativeFunction: spec => register(spec, true),
+      RegisterClassFunction: spec => register(spec, false),
+      SystemUpdate:systemUpdate,
+      GameSystem:Object.freeze({Define:DefineGameSystem}),
+      LaunchParameters:launchParameters,
+      TweakDB:frozenTweak,
+      gameVersion
+    });
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    updates.clear();
+    try { stopTick(); } catch (_) { tickId = null; }
+    for (const slot of slots.values()) { slot.binding = null; if (typeof slot.remove === 'function') { try { slot.remove(); } catch (_) {} } }
+    slots.clear();
+  }
+
+  return Object.freeze({
+    forPlugin, capabilities, gameVersion, stop,
+    diagnostics: () => ({capabilities:{...capabilities, gameVersion:versionStatus === 'resolved' && !!version?.fileVer}, gameVersion:versionStatus, version, updates:updates.size, nativeFunctions:[...slots.values()].filter(s => s.binding).length, ticking:tickId !== null})
+  });
+}
+
 // Source-level adaptation of the RED4ext v1 plugin lifecycle. Not its binary ABI.
 const RED4extMP = (() => {
   const EMainReason = Object.freeze({Load:0, Unload:1});
   const API_VERSION = 1;
-  const VERSION = "0.1.10";
+  const VERSION = "0.2.0";
   const EGameStateType = Object.freeze({BaseInitialization:0,Initialization:1,Running:2,Shutdown:3});
   const stateNames = Object.keys(EGameStateType);
   // Value-only version helpers; no dependency on executable metadata or process memory.
@@ -594,87 +7323,131 @@ const RED4extMP = (() => {
     }
     return {forPlugin,counts:()=>({channels:channels.size,persistentChannels:[...channels.values()].filter(c=>c.persistent).length,watches:watches.size,events:events.size,polling}),stop(){closed=true;for(const stop of [...watches])stop();channels.clear();events.clear();if(removeRoute)removeRoute();}};
   }
-  function createRuntime({side, mp, log=console, plugins=[], assets=[], bridge=null, ecsFactory=null, channelStore=null}) {
-    const registry = new Map(), active = [], callbacks = new Map(), stagesSeen = new Set();
+  // Plugin registration, ordering and loading go through createPluginLoader (src/plugin-loader.js).
+  // isolatePlugins:false keeps the strict v0.1 contract of createRuntime (any rejected plugin throws here,
+  // a failed Main(Load) unloads everything). The packaged resource passes true: per-plugin isolation as upstream.
+  let sdkValues = null;
+  const getValues = () => sdkValues ??= createSdkValues(versions);
+  const asyncKinds = ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'];
+  function createRuntime({side, mp, log=console, plugins=[], assets=[], bridge=null, ecsFactory=null, channelStore=null,
+    loaderConfig=null, isolatePlugins=false, sinks=null, faults=null, streams=null}) {
+    const callbacks = new Map(), stagesSeen = new Set();
     if(!["client","server"].includes(side))throw Error("Invalid runtime side");
     let stopped = false, started = false, lastStage = -1;
     const openStates = new Set(), shutdownStates = [], pendingLifecycle = [];
     let deliveringLifecycle = false;
     const has=(obj,name)=>typeof obj?.[name]==="function";
+    const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
     const client=side==="client", game=client?mp.game:null;
     const ecs = !client && ecsFactory && has(mp.events,"on") && has(mp.events,"off")
       ? ecsFactory(mp) : null;
-    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
-      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
-      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
-      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:client&&has(mp,"setTick")&&has(mp,"clearTick"),
-      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
-      rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
-      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at"))});
-    const valueRegistry=makeValueRegistry();
+    // Pure SDK modules bundled before core.js; each is optional so a partial bundle still starts.
+    const hashing = typeof RED4extMPHashing !== "undefined" ? RED4extMPHashing : null;
+    const containers = typeof RED4extMPContainers !== "undefined" ? RED4extMPContainers : null;
+    const nativeEnums = typeof RED4extMPNativeEnums !== "undefined" ? RED4extMPNativeEnums : null;
+    const values = getValues();
     const errors=[];
+    const journal = faults ?? (typeof createFaultJournal === "function" ? createFaultJournal({side, sink:{log(){}}}) : null);
+    // An integrator journal (server-entry.js: sink = loader log, console + file) already prints every fault;
+    // the built-in fallback journal has a silent sink, so the console line comes from here.
+    const journalEchoes = !!faults;
     function report(entry,phase,e){
       const message=String(e).slice(0,300);
       if(errors.length<100)errors.push({plugin:entry.info.id,phase,message});
-      log.error("[RED4ext-MP] "+entry.info.id+" "+phase+": "+message);
+      let recorded=false;
+      if(journal){try{journal.record(entry.info.id,phase,e);recorded=true;}catch(_){}}
+      if(!(journalEchoes&&recorded))log.error("[RED4ext-MP] "+entry.info.id+" "+phase+": "+message);
     }
+    // Runtime-wide stage gate (per-plugin liveness is checked by the plugin-scoped wrappers).
+    const stageReady=allowed=>{
+      if(!client)throw Error("Game natives are client-only");
+      if(!allowed.some(s=>stagesSeen.has(s)))throw Error("Game stage not ready");
+    };
+    const rttiRegistry = typeof createRttiRegistry === "function" ? createRttiRegistry({hashing, engineEnums:nativeEnums}) : null;
+    const natives = typeof createGameNatives === "function"
+      ? createGameNatives({side, mp, report, requireStage:stageReady, hashing, values, rtti:rttiRegistry?.system ?? null}) : null;
+    const scriptRegistry = typeof createScriptRegistry === "function"
+      ? createScriptRegistry({assets, report, logWarn:m=>(log.warn||log.log).call(log,m)}) : null;
+    const nat = natives?.capabilities ?? {};
+    // Server timers: setTimeout chains, https://docs.cyber.mp/guides/recipes/hotreload/
+    const serverTimers = !client && typeof setTimeout === "function" && typeof clearTimeout === "function";
+    // Client ticks: https://docs.cyber.mp/reference/client/api/global/mpclient/#settick and #cleartick
+    const clientTicks = client && has(mp,"setTick") && has(mp,"clearTick");
+    const serverStates = !client && typeof createGameStateSystem === "function"
+      ? createGameStateSystem({side:"server", report, deliver:fn=>deliverLifecycle(fn), values:EGameStateType}) : null;
+    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
+      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
+      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
+      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:clientTicks,
+      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
+      rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
+      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at")),
+      gameCalls:nat.gameCalls===true,scriptGameInstance:nat.scriptGameInstance===true,variants:nat.variants===true,
+      nativeFunctionBinding:nat.nativeFunctionBinding===true,systemUpdate:nat.systemUpdate===true,launchParameters:nat.launchParameters===true,
+      // The game version is known only after onGameLoaded; see diagnostics().gameVersion.
+      gameVersion:false,
+      hashing:!!hashing,bigint:hashing?.capabilities?.bigint===true,sdkValues:true,containers:!!containers,
+      weakRefs:containers?.capabilities?.weakRefs===true,nativeEnums:!!nativeEnums,rttiSystem:!!rttiRegistry,
+      jobs:!!containers&&(clientTicks||serverTimers),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
+      fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams});
+    const valueRegistry=makeValueRegistry();
     const pluginState=makePluginState({side,bridge,report,channelStore});
     const namedHooks = client ? createNamedHookRegistry(game, report) : null;
     const assetSet=new Set(assets);
     const services=new Map();
-    for (const plugin of plugins) {
-      if(!plugin||typeof plugin.Query!=="function"||typeof plugin.Main!=="function")throw Error("Invalid plugin");
-      const raw=plugin.Query();
-      if(!raw||!validPluginId(raw.id))throw Error("Invalid plugin");
-      parseVersion(raw.version);
-      if(raw.dependencies!==undefined&&!Array.isArray(raw.dependencies))throw Error("Invalid dependencies: "+raw.id);
-      const requirements=(raw.dependencies||[]).map(dep=>{
-        const d=typeof dep==="string"?{id:dep}:dep;
-        if(!d||!validPluginId(d.id))throw Error("Invalid dependency: "+raw.id);
-        if(d.minVersion!==undefined)parseVersion(d.minVersion);
-        if(d.maxVersionExclusive!==undefined)parseVersion(d.maxVersionExclusive);
-        if(d.minVersion&&d.maxVersionExclusive&&compareSem(d.minVersion,d.maxVersionExclusive,true)>=0)throw Error("Invalid dependency range: "+d.id);
-        return Object.freeze({id:d.id,minVersion:d.minVersion,maxVersionExclusive:d.maxVersionExclusive});
-      });
-      if(new Set(requirements.map(d=>d.id)).size!==requirements.length)throw Error("Duplicate dependency: "+raw.id);
-      if(raw.minRuntimeVersion!==undefined&&compareSem(VERSION,raw.minRuntimeVersion,true)<0)throw Error("Incompatible MP runtime: "+raw.id);
-      const required=raw.requiresCapabilities??[];
-      if(!Array.isArray(required)||required.some(k=>typeof k!=="string"||!Object.prototype.hasOwnProperty.call(capabilities,k)||!capabilities[k]))throw Error("Required capability unavailable: "+raw.id);
-      if(raw.side!==undefined&&raw.side!==side)throw Error("Plugin side mismatch: "+raw.id);
-      if(registry.has(raw.id))throw Error("Duplicate plugin: "+raw.id);
-      if(plugin.Supports&&plugin.Supports()!==API_VERSION)throw Error("Incompatible API: "+raw.id);
-      const info=Object.freeze({id:raw.id,name:typeof raw.name==="string"?raw.name:raw.id,author:typeof raw.author==="string"?raw.author:"",version:raw.version,
-        dependencies:Object.freeze(requirements.map(d=>d.id)),requiresCapabilities:Object.freeze([...required]),side});
-      registry.set(info.id,{plugin,info,requirements,cleanups:[],state:"registered"});
+    const strip=m=>String(m).replace(/^\[RED4ext-MP\] /,"");
+    // Loader messages (upstream PluginSystem wording) go to the loader log file when configured, to the console in
+    // isolation mode, and are dropped in strict mode, where every rejection throws from createRuntime instead.
+    const loaderLog = sinks
+      ? Object.fromEntries(["debug","info","warn","error","log"].map(l=>[l,m=>sinks.loader.log(l==="log"?"info":l,strip(m))]))
+      : isolatePlugins ? log : Object.freeze({debug(){},info(){},warn(){},error(){},log(){}});
+    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities,
+      runtimeCheck: client && natives ? rt => natives.gameVersion.evaluate(rt) : null,
+      validPluginId, parseVersion, compareSem, mpVersion:VERSION, isStopped:()=>stopped});
+    const registration = loader.register(Array.from(plugins));
+    const ordering = loader.order(registration.accepted);
+    if(!isolatePlugins){
+      const bad=registration.rejected.find(r=>r.kind==="not-a-plugin"||r.kind==="incompatible");
+      if(bad)throw Error("Plugin rejected "+(bad.id?bad.id:"#"+bad.index)+" ("+bad.phase+"): "+bad.reason);
+      if(ordering.skipped.length)throw Error("Plugin rejected "+ordering.skipped[0].id+": "+ordering.skipped[0].reason);
     }
-    const order=[], visiting=new Set(), visited=new Set();
-    function visit(id) {
-      if (visiting.has(id)) throw Error("Circular dependency: "+id);
-      if (visited.has(id)) return;
-      const entry=registry.get(id);
-      if (!entry) throw Error("Missing dependency: "+id);
-      visiting.add(id);
-      for(const dep of entry.requirements){
-        visit(dep.id);
-        const v=registry.get(dep.id).info.version;
-        if((dep.minVersion&&compareSem(v,dep.minVersion,true)<0)||(dep.maxVersionExclusive&&compareSem(v,dep.maxVersionExclusive,true)>=0))throw Error("Incompatible dependency version: "+id+" -> "+dep.id+" ("+v+")");
-      }
-      visiting.delete(id); visited.add(id); order.push(entry);
-    }
-    for(const id of registry.keys()) visit(id);
+    const entries = registration.accepted, order = ordering.ordered;
+    const isLive = entry => !stopped && (entry.state==="active"||entry.state==="loading"||entry.state==="unloading");
+    // Per-runtime SDK values shared by every plugin.
+    // https://docs.cyber.mp/reference/client/api/natives/mpgamehashes/ (fromCname)
+    const stageHashes = client ? Object.freeze({fromCname:v=>{stageReady(["onTweak","onInit","onGameLoaded"]);if(!has(mp.game?.hashes,"fromCname"))throw Error("CyberMP API unavailable: fromCname");return mp.game.hashes.fromCname(v);}}) : null;
+    const sdkContainers = containers ? Object.freeze(Object.fromEntries(Object.entries(containers).filter(([k])=>k!=="createJobQueue"&&k!=="createFileStreamFactory"))) : null;
+    const jobScheduler = clientTicks
+      // https://docs.cyber.mp/reference/client/api/global/mpclient/#settick (one-shot: cleared on first frame)
+      ? {schedule:fn=>{const h={id:null,done:false};h.id=mp.setTick(()=>{if(h.done)return;h.done=true;try{mp.clearTick(h.id);}catch(_){}fn();});return h;},
+         cancel:h=>{if(h&&!h.done){h.done=true;mp.clearTick(h.id);}}}
+      // https://docs.cyber.mp/guides/recipes/hotreload/ (server setTimeout)
+      : serverTimers ? {schedule:fn=>setTimeout(fn,0),cancel:id=>clearTimeout(id)} : null;
+    const runtimeInfo=()=>Object.freeze({side,host:"CyberMP",version:VERSION,gameVersion:natives?.gameVersion.get()??null,gameVersionStatus:natives?.gameVersion.status()??"unavailable"});
     function makeSdk(entry) {
-      const emit=(level,handle,message,args)=>{
+      const levelNames={Trace:"trace",Debug:"debug",Info:"info",Warn:"warn",Error:"error",Critical:"critical"};
+      const pluginSink=sinks?sinks.forPlugin(entry.info.id):null;
+      const emit=(name,level,handle,message,args)=>{
         if(handle!==entry.info.id) throw Error("Invalid plugin handle");
         const text = args === undefined ? String(message) : formatLogMessage(message, args);
+        // Server with config/fs: per-plugin rotating file + console through the configured level (plugin-logs.js).
+        if(pluginSink){pluginSink.log(levelNames[name],text);return;}
         (log[level]||log.log).call(log, "[RED4ext-MP/"+side+"/"+handle+"] "+text);
       };
       const logger={};
       for(const [name,level] of Object.entries({Trace:"debug",Debug:"debug",Info:"info",Warn:"warn",Error:"error",Critical:"error"})) {
-        logger[name]=(handle,message)=>emit(level,handle,message);
+        logger[name]=(handle,message)=>emit(name,level,handle,message);
         logger[name+"W"]=logger[name];
-        logger[name+"F"]=logger[name+"WF"]=(handle,format,...args)=>emit(level,handle,format,args);
+        logger[name+"F"]=logger[name+"WF"]=(handle,format,...args)=>emit(name,level,handle,format,args);
       }
-      const requireActive=()=>{if(stopped||!active.includes(entry))throw Error("Plugin inactive or resource stopped");};
+      const requireActive=()=>{if(!isLive(entry))throw Error("Plugin inactive or resource stopped");};
+      // CNamePool: one pool per plugin (own quota, Clear only touches the caller's names), emptied at unload.
+      const pool = hashing ? hashing.createNamePool({hostHashes:stageHashes, limit:4096}) : null;
+      if(pool)entry.cleanups.push(()=>pool.Clear());
+      const gated=fn=>(...args)=>{requireActive();return fn(...args);};
+      const namePool = pool ? Object.freeze({capabilities:pool.capabilities, Add:gated(pool.Add), Get:gated(pool.Get), Has:gated(pool.Has),
+        Size:gated(pool.Size), Clear:gated(()=>pool.Clear())}) : null;
+      const sdkHashing = hashing ? Object.freeze({...hashing, namePool}) : null;
       const requireClient=()=>{if(side!=="client")throw Error("Game natives are client-only");requireActive();};
       const queueStage=(name,fn)=>{
         requireClient();
@@ -689,7 +7462,7 @@ const RED4extMP = (() => {
       const onStage=(name,fn)=>{queueStage(name,fn);return true;};
       const requireStage=(allowed)=>{
         requireClient();
-        if(!allowed.some(s=>stagesSeen.has(s)))throw Error("Game stage not ready");
+        stageReady(allowed);
       };
       const checkHandle=h=>{if(h!==entry.info.id)throw Error("Invalid plugin handle");};
       const keyString=v=>{if(typeof v!=="string"||!v.length)throw Error("Expected nonempty native name");return v;};
@@ -697,19 +7470,64 @@ const RED4extMP = (() => {
         if(typeof owner?.[name]!=="function")throw Error("CyberMP API unavailable: "+name);
         return owner[name](...args);
       };
+      // Named hooks: https://docs.cyber.mp/guides/client/observes/ and https://docs.cyber.mp/guides/client/overrides/
+      // Every live token is recorded (bounded: new hooks over the limit are refused), so Detach-by-target and the
+      // unload cleanup below always find it. With isolatePlugins one plugin can unload while the runtime keeps running.
+      const hookTargets=new Map(), holders=new Map(); // token -> {cls,method,mode}; token -> original holder
       const hook = (mode, cls, method, fn) => {
         requireClient();
         keyString(cls);
         keyString(method);
-        return namedHooks.attach(entry, mode, cls, method, fn, install => {
+        if(hookTargets.size>=1024)throw Error("Hook limit reached (1024 per plugin)");
+        const token = namedHooks.attach(entry, mode, cls, method, fn, install => {
           if (!stagesSeen.has('onInit')) return queueStage('onInit', install);
           install();
           return null;
         });
+        hookTargets.set(token,{cls,method,mode});
+        return token;
       };
-      const detach = (handle, token) => {
+      const release=token=>{
+        const ok=namedHooks?.detach(entry,token)??false;
+        if(hookTargets.has(token)){
+          hookTargets.delete(token);
+          const holder=holders.get(token);
+          if(holder){holders.delete(token);try{holder.call=null;}catch(_){}}
+        }
+        return ok;
+      };
+      // Unload: drop every binding (observers go inert, a pending onInit install is cancelled, the override slot is freed).
+      if(namedHooks)entry.cleanups.push(()=>{for(const t of [...hookTargets.keys()])release(t);});
+      const v1Modes={before:"observeBefore",after:"observeAfter",override:"override"};
+      const hostModes=new Set(Object.values(v1Modes));
+      // v1 Hooking::Attach(handle, target, detour, original): target is {className, methodName, mode} instead of an
+      // address; `original` is a writable holder whose .call(...) continues into the original method (override only).
+      const attach=(h,target,fn,original)=>{
+        checkHandle(h);
+        if(!target||typeof target!=="object"||!own(v1Modes,target.mode))throw Error("Address-based Attach unavailable; specify {className,methodName,mode}");
+        const mode=v1Modes[target.mode];
+        if(original===undefined||original===null)return hook(mode,target.className,target.methodName,fn);
+        if(typeof original!=="object"||Object.isFrozen(original))throw Error("Attach: original must be a writable object holder");
+        if(mode!=="override")throw Error("Attach: original is only available for override hooks");
+        if(typeof fn!=="function"||asyncKinds.includes(fn.constructor?.name))throw Error("Invalid synchronous hook");
+        const stack=[];
+        const token=hook(mode,target.className,target.methodName,(...args)=>{stack.push(args[args.length-1]);try{return fn(...args);}finally{stack.pop();}});
+        holders.set(token,original);
+        original.call=(...args)=>{if(!stack.length)throw Error("original is only callable during the hooked call");return stack[stack.length-1](...args);};
+        return token;
+      };
+      // v1 Hooking::Detach(handle, target): every hook of this plugin at {className, methodName, mode?}, or one token.
+      const detach = (handle, target) => {
         checkHandle(handle);
-        return namedHooks?.detach(entry, token) ?? false;
+        if(typeof target==="number"||typeof target==="bigint")throw Error("Address-based Detach unavailable; specify {className,methodName,mode?} or a hook token");
+        if(target&&typeof target==="object"){
+          const wanted=target.mode===undefined?null:own(v1Modes,target.mode)?v1Modes[target.mode]:hostModes.has(target.mode)?target.mode:undefined;
+          if(wanted===undefined)return false;
+          let count=0;
+          for(const [token,t] of [...hookTargets])if(t.cls===target.className&&t.method===target.methodName&&(wanted===null||t.mode===wanted)&&release(token))count++;
+          return count>0;
+        }
+        return release(target);
       };
       const tweakMethods={GetFlat:"getFlat",GetRecord:"getRecord",GetRecords:"getRecords",Query:"query",SetFlat:"setFlat",SetFlats:"setFlats",SetFlatNoUpdate:"setFlatNoUpdate",Update:"updateRecord",UpdateRecord:"updateRecord",CreateRecord:"createRecord"};
       const tweak={};
@@ -717,7 +7535,16 @@ const RED4extMP = (() => {
       const hashes={};
       for(const name of ["toCname","fromCname","toResref","fromResref","toTweakdbid","fromTweakdbid"])hashes[name]=v=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game.hashes,name,[keyString(v)]);};
       const types=new Map();
-      const registerType=(name,kind)=>{requireActive();keyString(name);if(types.has(name)&&types.get(name)!==kind)throw Error("Conflicting type annotation");types.set(name,kind);return true;};
+      const registerType=(name,kind)=>{
+        requireActive();keyString(name);
+        if(types.has(name)&&types.get(name)!==kind)throw Error("Conflicting type annotation");
+        types.set(name,kind);
+        // Global, upstream-shaped list (diagnostics and tools/script-report.cjs only; there is no compiler).
+        if(scriptRegistry&&/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)&&name.length<=256)scriptRegistry[kind==="neverRef"?"RegisterNeverRefType":"RegisterMixedRefType"](name);
+        return true;
+      };
+      const scriptView=scriptRegistry?scriptRegistry.forPlugin(entry,requireActive):null;
+      if(scriptRegistry)entry.cleanups.push(()=>scriptRegistry.removePlugin(entry.info.id));
       const rtti=valueRegistry.forPlugin(entry,requireActive);
       const {eventApi,stateApi}=pluginState.forPlugin(entry,rtti,requireActive);
       const entityKinds={player:["Player","players"],vehicle:["Vehicle","vehicles"],ped:["Ped","peds"],object:["Object","objects"]};
@@ -753,76 +7580,127 @@ const RED4extMP = (() => {
         on: onStage,
         Add(handle, type, handlers) {
           checkHandle(handle);
-          requireClient();
-          return registerGameState(entry, type, handlers, onStage);
+          if (client) {
+            requireClient();
+            return registerGameState(entry, type, handlers, onStage);
+          }
+          // Server: StateSystem port (src/game-state-system.js) driven by setTimeout ticks.
+          requireActive();
+          if (!serverStates) throw Error('Server game states unavailable');
+          return serverStates.add(entry, type, handlers);
         }
       };
-      return Object.freeze({
-        apiVersion:API_VERSION, version:VERSION, runtime:"CyberMP", side, logger:Object.freeze(logger),
-        config:Object.freeze({...entry.plugin.config}),
-        services:Object.freeze({
-          register(name,fn){
-            if(stopped||!active.includes(entry)||typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name)||typeof fn!=="function")throw Error("Invalid service");
-            const key=entry.info.id+":"+name;if(services.has(key))throw Error("Duplicate service: "+key);
-            services.set(key,{entry,fn});entry.cleanups.push(()=>services.delete(key));return key;
-          },
-          call(pluginId,name,...args){
-            if(stopped)throw Error("Resource stopped");
-            if(pluginId!==entry.info.id&&!(entry.info.dependencies||[]).includes(pluginId))throw Error("Undeclared dependency: "+pluginId);
-            const svc=services.get(pluginId+":"+name);if(!svc)throw Error("Service not found");
-            return svc.fn(...args);
-          }
-        }),
-        rpc:Object.freeze({
-          register(name,options){
-            if(!bridge)throw Error("RPC unavailable");
-            if(stopped||!active.includes(entry))throw Error("Plugin inactive");
-            if(typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name))throw Error("Invalid RPC method name");
-            const remove=bridge.register(entry.info.id+":"+name,options);
-            entry.cleanups.push(remove);return remove;
-          },
-          call(method,payload,player){
-            if(!bridge||stopped||!active.includes(entry))return Promise.reject(Error("RPC unavailable"));
-            return side==="server"?bridge.call(player,method,payload):bridge.call(method,payload);
-          }
-        }),
-        gameStates:Object.freeze(states),
-        capabilities, versions, rtti, entities, events:eventApi, state:stateApi,
-        ecs:ecs?.forPlugin(entry,rtti,requireActive) ?? null,
-        hooking:Object.freeze({
-          Attach:(h,target,fn)=>{checkHandle(h);if(!target||typeof target!=="object"||!["before","after","override"].includes(target.mode))throw Error("Address-based Attach unavailable; specify {className,methodName,mode}");return hook({before:"observeBefore",after:"observeAfter",override:"override"}[target.mode],target.className,target.methodName,fn);},
-          Detach:detach,
-          ObserveBefore:(c,m,f)=>hook("observeBefore",c,m,f),
-          ObserveAfter:(c,m,f)=>hook("observeAfter",c,m,f),
-          Override:(c,m,f)=>hook("override",c,m,f)
-        }),
-        scripts:Object.freeze({
-          Add:(h,path)=>{
-            checkHandle(h);requireActive();
-            if(typeof path!=="string")throw Error("Expected compiled script path");
-            const key=path.replace(/^\.\//,"").replace(/\\/g,"/").replace(/\/$/,"");
-            if(/\.reds$/i.test(key))throw Error("Compile .reds offline first");
-            if(!key.startsWith("assets/")||key.split("/").some(s=>!s||s==="."||s===".."))throw Error("Invalid compiled script path");
-            if(/\.redscripts?$/i.test(key)&&assetSet.has(key))return true;
-            if([...assetSet].some(p=>p.startsWith(key+"/")&&/\.redscripts?$/i.test(p)))return true;
-            throw Error("Compiled script not declared in assets.json");
-          },
-          // Metadata only, cannot register native RTTI types with the actual engine.
-          RegisterNeverRefType:name=>registerType(name,"neverRef"),
-          annotationScope:"plugin-local",
-          RegisterMixedRefType:name=>registerType(name,"mixedRef"),
-          GetRegisteredType:name=>types.get(name),
-          ListRegisteredTypes:()=>Array.from(types,([name,kind])=>({name,kind}))
-        }),
-        game:Object.freeze({
-          GetPlayer:()=>{requireStage(["onGameLoaded"]);return mp.game.GetPlayer();},
-          GetSingleton:name=>{requireStage(["onInit","onGameLoaded"]);return call(mp.game,"getSingleton",[keyString(name)]);},
-          ToVariant:(value,type)=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"toVariant",[value,keyString(type)]);},
-          FromVariant:value=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"fromVariant",[value]);},
-          hashes:Object.freeze(hashes),
-          TweakDB:Object.freeze(tweak)
-        }),
-        onDispose:fn=>{requireActive();if(typeof fn!=="function")throw Error("Invalid cleanup");entry.cleanups.push(fn);}
+      // Job queues (RED4ext JobQueue adaptation, src/sdk-containers.js); every queue stops at plugin unload.
+      const queues=new Set();
+      entry.cleanups.push(()=>{for(const q of [...queues]){try{q.Stop();}catch(e){report(entry,"JobQueue.Stop",e);}}queues.clear();});
+      const jobs=Object.freeze({
+        CreateQueue(handle,opts={}){
+          checkHandle(handle);requireActive();
+          if(!containers||!jobScheduler)throw Error("Job queues unavailable: no documented scheduler");
+          if(!opts||typeof opts!=="object")throw Error("Invalid job queue options");
+          if(queues.size>=32)throw Error("Job queue limit reached");
+          const queue=containers.createJobQueue({...(opts.group!==undefined?{group:opts.group}:{}),...(opts.params!==undefined?{params:opts.params}:{}),
+            schedule:jobScheduler.schedule,cancel:jobScheduler.cancel,report:e=>report(entry,"JobQueue",e)});
+          queues.add(queue);
+          return queue;
+        }
+      });
+      // The factory (and every writer it opened) checks liveness on Open and before each commit: a reference kept
+      // past Main(Load) failure, unload or resourceStop throws instead of writing.
+      let fileStreams=null,streamsDead=false;
+      entry.cleanups.push(()=>{streamsDead=true;fileStreams=null;});
+      const getFileStreams=()=>{
+        if(streamsDead||!isLive(entry)||!capabilities.fileStreams)return null;
+        return fileStreams??=containers.createFileStreamFactory(streams.fs,streams.path,streams.root,entry.info.id,undefined,
+          ()=>{if(streamsDead)throw Error("Plugin inactive or resource stopped");requireActive();});
+      };
+      const installOverride = client && namedHooks && has(game,"override")
+        ? (_owner, cls, method, callback) => { const token = hook("override", cls, method, callback); return () => release(token); }
+        : undefined;
+      const gameNatives = natives ? natives.forPlugin(entry, requireActive, {onStage:queueStage, installOverride}) : null;
+      const rttiSystem = rttiRegistry ? rttiRegistry.forPlugin(entry, requireActive, {report}) : null;
+      const legacyHooking=Object.freeze({
+        Attach:attach,
+        Detach:detach,
+        ObserveBefore:(c,m,f)=>hook("observeBefore",c,m,f),
+        ObserveAfter:(c,m,f)=>hook("observeAfter",c,m,f),
+        Override:(c,m,f)=>hook("override",c,m,f)
+      });
+      const scripts=Object.freeze({
+        Add:(h,path)=>{
+          checkHandle(h);requireActive();
+          if(typeof path!=="string")throw Error("Expected compiled script path");
+          const key=path.replace(/^\.\//,"").replace(/\\/g,"/").replace(/\/$/,"");
+          if(/\.reds$/i.test(key))throw Error("Compile .reds offline first");
+          if(!key.startsWith("assets/")||key.split("/").some(s=>!s||s==="."||s===".."))throw Error("Invalid compiled script path");
+          const declared=(/\.redscripts?$/i.test(key)&&assetSet.has(key))||[...assetSet].some(p=>p.startsWith(key+"/")&&/\.redscripts?$/i.test(p));
+          if(!declared)throw Error("Compiled script not declared in assets.json");
+          // The global registry's verdict is the result (false at its 1024-entry limit), never a silent success.
+          if(scriptView&&scriptView.Add(h,key)!==true)return false;
+          return true;
+        },
+        // Metadata only, cannot register native RTTI types with the actual engine.
+        RegisterNeverRefType:name=>registerType(name,"neverRef"),
+        annotationScope:"plugin-local",
+        RegisterMixedRefType:name=>registerType(name,"mixedRef"),
+        GetRegisteredType:name=>types.get(name),
+        ListRegisteredTypes:()=>Array.from(types,([name,kind])=>({name,kind})),
+        GetGlobalRefType:name=>scriptRegistry?scriptRegistry.GetRefType(name):types.get(name),
+        ListScripts:()=>scriptRegistry?scriptRegistry.List():[]
+      });
+      return createPluginLoader.makeSdkTable({
+        // v0.1 contract kept: sdk.runtime === "CyberMP". The upstream v1 Sdk::runtime value lives in runtimeVersion.
+        runtime:"CyberMP",
+        logger:Object.freeze(logger), hooking:legacyHooking, gameStates:Object.freeze(states), scripts,
+        extras:{
+          apiVersion:API_VERSION, version:VERSION, host:"CyberMP", side,
+          // Upstream v1 Sdk::runtime (const SemVer*): product version of the running game (Runtime.hpp rule, 2.50 -> 2.5.0),
+          // known after onGameLoaded on the client; null before, for hotfix builds (no documented product SemVer) and on the server.
+          get runtimeVersion(){return natives?.gameVersion.sdkRuntimeSemVer() ?? null;},
+          // MP extra: the game's FileVer (what PluginInfo.runtime is compared with), same lifetime as runtimeVersion.
+          get runtimeFileVer(){return natives?.gameVersion.get()?.fileVer ?? null;},
+          get runtimeInfo(){return runtimeInfo();},
+          config:Object.freeze({...entry.plugin.config}),
+          services:Object.freeze({
+            register(name,fn){
+              if(!isLive(entry)||typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name)||typeof fn!=="function")throw Error("Invalid service");
+              const key=entry.info.id+":"+name;if(services.has(key))throw Error("Duplicate service: "+key);
+              services.set(key,{entry,fn});entry.cleanups.push(()=>services.delete(key));return key;
+            },
+            call(pluginId,name,...args){
+              if(stopped)throw Error("Resource stopped");
+              if(pluginId!==entry.info.id&&!(entry.info.dependencies||[]).includes(pluginId))throw Error("Undeclared dependency: "+pluginId);
+              const svc=services.get(pluginId+":"+name);if(!svc)throw Error("Service not found");
+              return svc.fn(...args);
+            }
+          }),
+          rpc:Object.freeze({
+            register(name,options){
+              if(!bridge)throw Error("RPC unavailable");
+              if(!isLive(entry))throw Error("Plugin inactive");
+              if(typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name))throw Error("Invalid RPC method name");
+              const remove=bridge.register(entry.info.id+":"+name,options);
+              entry.cleanups.push(remove);return remove;
+            },
+            call(method,payload,player){
+              if(!bridge||!isLive(entry))return Promise.reject(Error("RPC unavailable"));
+              return side==="server"?bridge.call(player,method,payload):bridge.call(method,payload);
+            }
+          }),
+          capabilities, versions, rtti, entities, events:eventApi, state:stateApi,
+          ecs:ecs?.forPlugin(entry,rtti,requireActive) ?? null,
+          game:Object.freeze({
+            GetPlayer:()=>{requireStage(["onGameLoaded"]);return call(mp.game,"GetPlayer",[]);},
+            GetSingleton:name=>{requireStage(["onInit","onGameLoaded"]);return call(mp.game,"getSingleton",[keyString(name)]);},
+            ToVariant:(value,type)=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"toVariant",[value,keyString(type)]);},
+            FromVariant:value=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"fromVariant",[value]);},
+            hashes:Object.freeze(hashes),
+            TweakDB:Object.freeze(tweak)
+          }),
+          hashing:sdkHashing, values, containers:sdkContainers, jobs, rttiSystem, natives:gameNatives, nativeEnums,
+          get fileStreams(){return getFileStreams();},
+          onDispose:fn=>{requireActive();if(typeof fn!=="function")throw Error("Invalid cleanup");entry.cleanups.push(fn);}
+        }
       });
     }
     // A stage change or resource stop may be requested inside a plugin callback.
@@ -926,7 +7804,15 @@ const RED4extMP = (() => {
         }
       });
     }
-
+    // CyberMP reports the game version only after the world loads (game-natives.js, probe labelled inferred).
+    // Non-independent plugins stay "pending" until then and are unloaded late when they do not match (L6).
+    function checkGameRuntime() {
+      if (!client || !natives) return;
+      try { natives.gameVersion.resolve(); } catch (_) { /* unresolved: pending plugins stay pending */ }
+      try { loader.deferRuntimeCheck(rt => natives.gameVersion.evaluate(rt)); }
+      catch (error) { log.error("[RED4ext-MP] runtime check failed: " + String(error).slice(0, 300)); }
+    }
+    function sessionEvent(name) { if (journal) { try { journal.sessionEvent(name); } catch (_) {} } }
     function dispatch(name) {
       const index = stages.indexOf(name);
       if (index < 0) throw Error('Invalid game stage: ' + name);
@@ -937,10 +7823,13 @@ const RED4extMP = (() => {
         if (stopped) return;
         lastStage = index;
         stagesSeen.add(name);
+        sessionEvent(name);
+        if (name === 'onGameLoaded') checkGameRuntime();
         const list = callbacks.get(name) || [];
         callbacks.delete(name);
         for (const {entry, fn} of list) {
           if (stopped) break;
+          if (!isLive(entry)) continue; // unloaded plugins (failed, incompatible) receive no further stages
           try { fn(); } catch (error) { report(entry, name, error); }
         }
       });
@@ -953,15 +7842,15 @@ const RED4extMP = (() => {
       if (!deliveringLifecycle) finishStop();
     }
     function finishStop() {
+      sessionEvent('resourceStop');
       for (const leave of openStates) leave();
       for (const shutdown of shutdownStates.splice(0).reverse()) shutdown();
-      for(const entry of active.splice(0).reverse()){
-        try{entry.plugin.Main(entry.info.id,EMainReason.Unload,entry.sdk);}catch(e){report(entry,"Unload",e);}
-        for(const fn of entry.cleanups.splice(0).reverse()){try{fn();}catch(e){report(entry,"Dispose",e);}}
-        entry.state="unloaded";
-      }
+      // StateSystem::Shutdown runs before the plugins unload, otherwise their Shutdown callbacks are gone.
+      if (serverStates) { try { serverStates.shutdown('resourceStop'); } catch (_) {} }
+      loader.unloadAll();
       namedHooks?.clear();
-      callbacks.clear();services.clear();pluginState.stop();valueRegistry.clear();ecs?.stop();
+      natives?.stop();
+      callbacks.clear();services.clear();pluginState.stop();valueRegistry.clear();ecs?.stop();rttiRegistry?.clear();
     }
     function start(){
       if(stopped||started)throw Error("Runtime already used");
@@ -969,19 +7858,41 @@ const RED4extMP = (() => {
       started=true;
       try{
         ecs?.start();
-        for(const entry of order){
-          entry.sdk=makeSdk(entry); active.push(entry);entry.state="loading";
-          const result=entry.plugin.Main(entry.info.id,EMainReason.Load,entry.sdk);
-          if(result===false||(result&&typeof result.then==="function"))throw Error("Plugin load failed: "+entry.info.id);
-          if(stopped)return;
-          entry.state="active";
+        let failure=null;
+        loader.loadAll(order,{makeSdk,
+          onFailed:(entry,error)=>{if(failure===null)failure={entry,error};},
+          isStopped:()=>stopped||(!isolatePlugins&&failure!==null)});
+        if(stopped)return;
+        if(failure&&!isolatePlugins){
+          const e=failure.error;
+          throw e&&typeof e==="object"&&e.message!=="Main returned false"&&!/^dependency not active/.test(e.message)?e:Error("Plugin load failed: "+failure.entry.info.id);
         }
       }catch(e){stop();throw e;}
+      // RTTIRegistrator: every register callback, then every post-register callback, once all plugins ran Main(Load)
+      // (upstream runs them when the engine initializes RTTI, after plugins load). Callback errors go through report();
+      // callbacks added later run immediately. A stop requested inside a callback is finished after the pass.
+      if(rttiRegistry)deliverLifecycle(()=>{try{rttiRegistry.seal();}catch(e){log.error("[RED4ext-MP] RTTI seal failed: "+String(e).slice(0,300));}});
+      if(stopped)return;
+      if(serverStates){
+        // No engine stages on the server: BaseInitialization and Initialization run one synchronous pass each
+        // right after loading, then Running is driven by setTimeout ticks until resourceStop (Shutdown).
+        for(const type of [EGameStateType.BaseInitialization,EGameStateType.Initialization,EGameStateType.Running]){if(stopped)break;serverStates.enter(type);}
+      }
       if(side==="client") {
         try{for(const name of stages){if(stopped)break;mp.game[name](()=>dispatch(name));}}catch(e){stop();throw e;}
       }
     }
-    return Object.freeze({start,stop,dispatch,diagnostics:()=>({side,version:VERSION,started,stopped,capabilities:{...capabilities},registry:valueRegistry.counts(),ecs:ecs?.counts() ?? null,replication:pluginState.counts(),stages:[...stagesSeen],plugins:[...registry.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state})),errors:errors.map(e=>({...e}))}),list:()=>active.map(e=>({...e.info})),get stopped(){return stopped;}});
+    const isActive=e=>e.state==="active"||e.state==="loading";
+    return Object.freeze({start,stop,dispatch,diagnostics:()=>({side,version:VERSION,started,stopped,capabilities:{...capabilities},
+      registry:valueRegistry.counts(),ecs:ecs?.counts() ?? null,replication:pluginState.counts(),stages:[...stagesSeen],
+      plugins:entries.map(e=>({id:e.info.id,version:e.info.version,state:e.state})),errors:errors.map(e=>({...e})),
+      incompatible:loader.getIncompatiblePlugins(),rejected:loader.getRejected(),
+      faults:journal?journal.list():[],sessionEvents:journal?journal.sessionEvents():[],
+      config:loaderConfig&&typeof createLoaderConfig==="function"?(()=>{try{return [...createLoaderConfig().describe(loaderConfig)];}catch(_){return null;}})():null,
+      gameVersion:natives?natives.diagnostics():null,runtimeInfo:runtimeInfo(),
+      gameStates:serverStates?serverStates.counts():null,scripts:scriptRegistry?scriptRegistry.Snapshot():null,
+      rttiSystem:rttiRegistry?rttiRegistry.counts():null,logs:sinks?sinks.counts():null}),
+      list:()=>order.filter(isActive).map(e=>({...e.info})),get stopped(){return stopped;}});
   }
   return Object.freeze({createRuntime,EMainReason,EGameStateType,API_VERSION,VERSION,versions});
 })();
@@ -1100,7 +8011,7 @@ const RED4extMPBridge = (() => {
 
 // Register ported client plugins here. Native calls stay on the game client.
 const plugins = [{
-  Query:()=>({id:"mp_client",name:"RED4ext-MP Client",author:"Ombra-Net",version:"0.1.10",dependencies:[]}),
+  Query:()=>({id:"mp_client",name:"RED4ext-MP Client",author:"Ombra-Net",version:"0.2.0",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){
@@ -1116,7 +8027,7 @@ const plugins = [{
 }];
 
 plugins.push(Object.assign((({
-  Query:()=>({id:"demo_client",name:"Ombra compatibility sample",version:"0.1.10",dependencies:[{id:"mp_client",minVersion:"0.1.8",maxVersionExclusive:"0.2.0"}],minRuntimeVersion:"0.1.8",side:"client",requiresCapabilities:["gameLifecycle","rpc"]}),
+  Query:()=>({id:"demo_client",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.2.0",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_client",minVersion:"0.2.0",maxVersionExclusive:"0.3.0"}],minRuntimeVersion:"0.2.0",side:"client",requiresCapabilities:["gameLifecycle","rpc"]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){
@@ -1139,7 +8050,9 @@ plugins.push(Object.assign((({
 const bridge=RED4extMPBridge.createClient(mp);
 let runtime;
 try {
-  runtime = RED4extMP.createRuntime({side:"client",mp,plugins,assets:packagedAssets,bridge});
+  // Per-plugin isolation as upstream PluginSystem. No config file is packaged for the client and it has no documented
+  // filesystem: loader config defaults (all plugins enabled, none ignored), console logging, no log files.
+  runtime = RED4extMP.createRuntime({side:"client",mp,plugins,assets:packagedAssets,bridge,isolatePlugins:true});
   mp.events.on("resourceStop", () => { runtime.stop(); bridge.stop(); });
   runtime.start();
 } catch (error) {

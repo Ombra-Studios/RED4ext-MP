@@ -22,3 +22,11 @@
 - [ ] Într-o etapă de inițializare, întoarce `false` la primul update. Confirmă că actualizările încetează când întorci `true` sau când clientul avansează la etapa următoare. După oprire, verifică absența actualizărilor din instanța veche.
 
 - [ ] Pe client, activează un override care scrie în log și apelează continuarea. Dezactivează-l, declanșează aceeași metodă, apoi activează-l din nou în aceeași sesiune. Confirmă că metoda își păstrează efectul și că primești exact un mesaj pentru fiecare apel cu jurnalizarea activă. [Exemplu de plugin](COMPATIBILITY.md#înlocuirea-unui-override).
+
+## v0.2.0
+- [ ] Prima pornire a serverului creează `data/red4ext_mp/config.toml`, `logs/red4ext_mp.loader-*.log` și câte un log per plugin; liniile „Using the following configuration” apar în logul loaderului.
+- [ ] Setează `plugins.ignored = ["demo_server"]`, repornește și confirmă că pluginul apare în `getDiagnostics().rejected`.
+- [ ] Pe client, după `onGameLoaded`, verifică `getDiagnostics().gameVersion`: dacă sonda `ScriptGameInstance.GetSystemRequestsHandler().GetGameVersion()` nu funcționează pe CyberMP, starea este `failed` și pluginurile cu runtime specific rămân în așteptare (nu sunt descărcate).
+- [ ] Cu `dev.console = true`, rulează comanda `red4ext status` de pe un client și confirmă că serverul scrie invocarea cu ID-ul jucătorului și refuză `loglevel <nivel>`.
+- [ ] Un plugin care aruncă în `Main` este descărcat singur; celelalte rămân active, iar la oprire apare un raport în `data/red4ext_mp/crash/`.
+

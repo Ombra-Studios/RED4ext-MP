@@ -8,7 +8,7 @@ const {execFileSync} = require('node:child_process');
 
 const project = path.resolve(__dirname, '..');
 const source = name => fs.readFileSync(path.join(project, 'src', name), 'utf8');
-const core = vm.runInNewContext(source('log-format.js') + source('core.js') + '\nRED4extMP', {console});
+const core = vm.runInNewContext(require('../tools/build.cjs').runtimeSources('server').map(source).join('\n') + '\nRED4extMP', {console});
 const fileStore = vm.runInNewContext(source('channel-files.js') + '\ncreateChannelFileStore');
 const id = 'garage:ledger';
 const uint64 = '18446744073709551615';

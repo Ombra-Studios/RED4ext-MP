@@ -3,7 +3,8 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const src=name=>fs.readFileSync(path.join(__dirname,'..','src',name),'utf8');
 const load=(name,globalName)=>vm.runInNewContext(src(name)+'\n'+globalName,{console,setTimeout,clearTimeout});
-const coreSource = src('named-hooks.js') + src('log-format.js') + src('core.js');
+const {runtimeSources}=require('../tools/build.cjs');
+const coreSource = runtimeSources('client').map(src).join('\n');
 const core = vm.runInNewContext(coreSource + '\nRED4extMP', {console,setTimeout,clearTimeout});
 const bridge=load('bridge.js','RED4extMPBridge');
 const quiet={info(){},debug(){},warn(){},error(){},log(){}};
@@ -190,7 +191,7 @@ test('built module demo and resource exports work across mock client/server',asy
  for(const [side,mp] of [['server',n.server],['client',n.client]])vm.runInNewContext(fs.readFileSync(path.join(base,side+'.js'),'utf8'),{mp,console:log,setTimeout,clearTimeout});
  stages.tweak();stages.init();stages.load.forEach(f=>f());
  await new Promise(resolve=>setImmediate(resolve));
- assert.equal(serverExports.getVersion(),'0.1.10');assert.equal(clientExports.getVersion(),'0.1.10');
+ assert.equal(serverExports.getVersion(),'0.2.0');assert.equal(clientExports.getVersion(),'0.2.0');
  assert.equal(serverExports.getCapabilities().namedHooks,false);assert.equal(clientExports.getCapabilities().gameLifecycle,true);assert.equal(clientExports.getDiagnostics().stages.length,3);
  assert.ok(serverExports.listPlugins().some(p=>p.id==='demo_server'));
  assert.ok(clientExports.listPlugins().some(p=>p.id==='demo_client'));

@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = name => fs.readFileSync(path.join(__dirname, '..', 'src', name), 'utf8');
-const core = vm.runInNewContext(source('named-hooks.js') + source('log-format.js') + source('core.js') + '\nRED4extMP', {console});
+const core = vm.runInNewContext(require('../tools/build.cjs').runtimeSources('client').map(source).join('\n') + '\nRED4extMP', {console});
 
 function startLogger(t, side = 'server') {
   const calls = [];

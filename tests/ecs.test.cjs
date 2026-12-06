@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const project = path.resolve(__dirname, '..');
 const source = name => fs.readFileSync(path.join(project, 'src', name), 'utf8');
-const {runtime, factory} = vm.runInNewContext(source('ecs.js') + source('log-format.js') + source('core.js') +
+const {runtime, factory} = vm.runInNewContext(require('../tools/build.cjs').runtimeSources('server').map(source).join('\n') +
   '\n({runtime: RED4extMP, factory: createEntityComponents})', {console});
 
 function host() {

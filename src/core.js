@@ -2,7 +2,7 @@
 const RED4extMP = (() => {
   const EMainReason = Object.freeze({Load:0, Unload:1});
   const API_VERSION = 1;
-  const VERSION = "0.1.10";
+  const VERSION = "0.2.0";
   const EGameStateType = Object.freeze({BaseInitialization:0,Initialization:1,Running:2,Shutdown:3});
   const stateNames = Object.keys(EGameStateType);
   // Value-only version helpers; no dependency on executable metadata or process memory.
@@ -335,87 +335,131 @@ const RED4extMP = (() => {
     }
     return {forPlugin,counts:()=>({channels:channels.size,persistentChannels:[...channels.values()].filter(c=>c.persistent).length,watches:watches.size,events:events.size,polling}),stop(){closed=true;for(const stop of [...watches])stop();channels.clear();events.clear();if(removeRoute)removeRoute();}};
   }
-  function createRuntime({side, mp, log=console, plugins=[], assets=[], bridge=null, ecsFactory=null, channelStore=null}) {
-    const registry = new Map(), active = [], callbacks = new Map(), stagesSeen = new Set();
+  // Plugin registration, ordering and loading go through createPluginLoader (src/plugin-loader.js).
+  // isolatePlugins:false keeps the strict v0.1 contract of createRuntime (any rejected plugin throws here,
+  // a failed Main(Load) unloads everything). The packaged resource passes true: per-plugin isolation as upstream.
+  let sdkValues = null;
+  const getValues = () => sdkValues ??= createSdkValues(versions);
+  const asyncKinds = ['AsyncFunction','GeneratorFunction','AsyncGeneratorFunction'];
+  function createRuntime({side, mp, log=console, plugins=[], assets=[], bridge=null, ecsFactory=null, channelStore=null,
+    loaderConfig=null, isolatePlugins=false, sinks=null, faults=null, streams=null}) {
+    const callbacks = new Map(), stagesSeen = new Set();
     if(!["client","server"].includes(side))throw Error("Invalid runtime side");
     let stopped = false, started = false, lastStage = -1;
     const openStates = new Set(), shutdownStates = [], pendingLifecycle = [];
     let deliveringLifecycle = false;
     const has=(obj,name)=>typeof obj?.[name]==="function";
+    const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
     const client=side==="client", game=client?mp.game:null;
     const ecs = !client && ecsFactory && has(mp.events,"on") && has(mp.events,"off")
       ? ecsFactory(mp) : null;
-    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
-      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
-      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
-      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:client&&has(mp,"setTick")&&has(mp,"clearTick"),
-      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
-      rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
-      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at"))});
-    const valueRegistry=makeValueRegistry();
+    // Pure SDK modules bundled before core.js; each is optional so a partial bundle still starts.
+    const hashing = typeof RED4extMPHashing !== "undefined" ? RED4extMPHashing : null;
+    const containers = typeof RED4extMPContainers !== "undefined" ? RED4extMPContainers : null;
+    const nativeEnums = typeof RED4extMPNativeEnums !== "undefined" ? RED4extMPNativeEnums : null;
+    const values = getValues();
     const errors=[];
+    const journal = faults ?? (typeof createFaultJournal === "function" ? createFaultJournal({side, sink:{log(){}}}) : null);
+    // An integrator journal (server-entry.js: sink = loader log, console + file) already prints every fault;
+    // the built-in fallback journal has a silent sink, so the console line comes from here.
+    const journalEchoes = !!faults;
     function report(entry,phase,e){
       const message=String(e).slice(0,300);
       if(errors.length<100)errors.push({plugin:entry.info.id,phase,message});
-      log.error("[RED4ext-MP] "+entry.info.id+" "+phase+": "+message);
+      let recorded=false;
+      if(journal){try{journal.record(entry.info.id,phase,e);recorded=true;}catch(_){}}
+      if(!(journalEchoes&&recorded))log.error("[RED4ext-MP] "+entry.info.id+" "+phase+": "+message);
     }
+    // Runtime-wide stage gate (per-plugin liveness is checked by the plugin-scoped wrappers).
+    const stageReady=allowed=>{
+      if(!client)throw Error("Game natives are client-only");
+      if(!allowed.some(s=>stagesSeen.has(s)))throw Error("Game stage not ready");
+    };
+    const rttiRegistry = typeof createRttiRegistry === "function" ? createRttiRegistry({hashing, engineEnums:nativeEnums}) : null;
+    const natives = typeof createGameNatives === "function"
+      ? createGameNatives({side, mp, report, requireStage:stageReady, hashing, values, rtti:rttiRegistry?.system ?? null}) : null;
+    const scriptRegistry = typeof createScriptRegistry === "function"
+      ? createScriptRegistry({assets, report, logWarn:m=>(log.warn||log.log).call(log,m)}) : null;
+    const nat = natives?.capabilities ?? {};
+    // Server timers: setTimeout chains, https://docs.cyber.mp/guides/recipes/hotreload/
+    const serverTimers = !client && typeof setTimeout === "function" && typeof clearTimeout === "function";
+    // Client ticks: https://docs.cyber.mp/reference/client/api/global/mpclient/#settick and #cleartick
+    const clientTicks = client && has(mp,"setTick") && has(mp,"clearTick");
+    const serverStates = !client && typeof createGameStateSystem === "function"
+      ? createGameStateSystem({side:"server", report, deliver:fn=>deliverLifecycle(fn), values:EGameStateType}) : null;
+    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
+      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
+      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
+      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:clientTicks,
+      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
+      rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
+      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at")),
+      gameCalls:nat.gameCalls===true,scriptGameInstance:nat.scriptGameInstance===true,variants:nat.variants===true,
+      nativeFunctionBinding:nat.nativeFunctionBinding===true,systemUpdate:nat.systemUpdate===true,launchParameters:nat.launchParameters===true,
+      // The game version is known only after onGameLoaded; see diagnostics().gameVersion.
+      gameVersion:false,
+      hashing:!!hashing,bigint:hashing?.capabilities?.bigint===true,sdkValues:true,containers:!!containers,
+      weakRefs:containers?.capabilities?.weakRefs===true,nativeEnums:!!nativeEnums,rttiSystem:!!rttiRegistry,
+      jobs:!!containers&&(clientTicks||serverTimers),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
+      fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams});
+    const valueRegistry=makeValueRegistry();
     const pluginState=makePluginState({side,bridge,report,channelStore});
     const namedHooks = client ? createNamedHookRegistry(game, report) : null;
     const assetSet=new Set(assets);
     const services=new Map();
-    for (const plugin of plugins) {
-      if(!plugin||typeof plugin.Query!=="function"||typeof plugin.Main!=="function")throw Error("Invalid plugin");
-      const raw=plugin.Query();
-      if(!raw||!validPluginId(raw.id))throw Error("Invalid plugin");
-      parseVersion(raw.version);
-      if(raw.dependencies!==undefined&&!Array.isArray(raw.dependencies))throw Error("Invalid dependencies: "+raw.id);
-      const requirements=(raw.dependencies||[]).map(dep=>{
-        const d=typeof dep==="string"?{id:dep}:dep;
-        if(!d||!validPluginId(d.id))throw Error("Invalid dependency: "+raw.id);
-        if(d.minVersion!==undefined)parseVersion(d.minVersion);
-        if(d.maxVersionExclusive!==undefined)parseVersion(d.maxVersionExclusive);
-        if(d.minVersion&&d.maxVersionExclusive&&compareSem(d.minVersion,d.maxVersionExclusive,true)>=0)throw Error("Invalid dependency range: "+d.id);
-        return Object.freeze({id:d.id,minVersion:d.minVersion,maxVersionExclusive:d.maxVersionExclusive});
-      });
-      if(new Set(requirements.map(d=>d.id)).size!==requirements.length)throw Error("Duplicate dependency: "+raw.id);
-      if(raw.minRuntimeVersion!==undefined&&compareSem(VERSION,raw.minRuntimeVersion,true)<0)throw Error("Incompatible MP runtime: "+raw.id);
-      const required=raw.requiresCapabilities??[];
-      if(!Array.isArray(required)||required.some(k=>typeof k!=="string"||!Object.prototype.hasOwnProperty.call(capabilities,k)||!capabilities[k]))throw Error("Required capability unavailable: "+raw.id);
-      if(raw.side!==undefined&&raw.side!==side)throw Error("Plugin side mismatch: "+raw.id);
-      if(registry.has(raw.id))throw Error("Duplicate plugin: "+raw.id);
-      if(plugin.Supports&&plugin.Supports()!==API_VERSION)throw Error("Incompatible API: "+raw.id);
-      const info=Object.freeze({id:raw.id,name:typeof raw.name==="string"?raw.name:raw.id,author:typeof raw.author==="string"?raw.author:"",version:raw.version,
-        dependencies:Object.freeze(requirements.map(d=>d.id)),requiresCapabilities:Object.freeze([...required]),side});
-      registry.set(info.id,{plugin,info,requirements,cleanups:[],state:"registered"});
+    const strip=m=>String(m).replace(/^\[RED4ext-MP\] /,"");
+    // Loader messages (upstream PluginSystem wording) go to the loader log file when configured, to the console in
+    // isolation mode, and are dropped in strict mode, where every rejection throws from createRuntime instead.
+    const loaderLog = sinks
+      ? Object.fromEntries(["debug","info","warn","error","log"].map(l=>[l,m=>sinks.loader.log(l==="log"?"info":l,strip(m))]))
+      : isolatePlugins ? log : Object.freeze({debug(){},info(){},warn(){},error(){},log(){}});
+    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities,
+      runtimeCheck: client && natives ? rt => natives.gameVersion.evaluate(rt) : null,
+      validPluginId, parseVersion, compareSem, mpVersion:VERSION, isStopped:()=>stopped});
+    const registration = loader.register(Array.from(plugins));
+    const ordering = loader.order(registration.accepted);
+    if(!isolatePlugins){
+      const bad=registration.rejected.find(r=>r.kind==="not-a-plugin"||r.kind==="incompatible");
+      if(bad)throw Error("Plugin rejected "+(bad.id?bad.id:"#"+bad.index)+" ("+bad.phase+"): "+bad.reason);
+      if(ordering.skipped.length)throw Error("Plugin rejected "+ordering.skipped[0].id+": "+ordering.skipped[0].reason);
     }
-    const order=[], visiting=new Set(), visited=new Set();
-    function visit(id) {
-      if (visiting.has(id)) throw Error("Circular dependency: "+id);
-      if (visited.has(id)) return;
-      const entry=registry.get(id);
-      if (!entry) throw Error("Missing dependency: "+id);
-      visiting.add(id);
-      for(const dep of entry.requirements){
-        visit(dep.id);
-        const v=registry.get(dep.id).info.version;
-        if((dep.minVersion&&compareSem(v,dep.minVersion,true)<0)||(dep.maxVersionExclusive&&compareSem(v,dep.maxVersionExclusive,true)>=0))throw Error("Incompatible dependency version: "+id+" -> "+dep.id+" ("+v+")");
-      }
-      visiting.delete(id); visited.add(id); order.push(entry);
-    }
-    for(const id of registry.keys()) visit(id);
+    const entries = registration.accepted, order = ordering.ordered;
+    const isLive = entry => !stopped && (entry.state==="active"||entry.state==="loading"||entry.state==="unloading");
+    // Per-runtime SDK values shared by every plugin.
+    // https://docs.cyber.mp/reference/client/api/natives/mpgamehashes/ (fromCname)
+    const stageHashes = client ? Object.freeze({fromCname:v=>{stageReady(["onTweak","onInit","onGameLoaded"]);if(!has(mp.game?.hashes,"fromCname"))throw Error("CyberMP API unavailable: fromCname");return mp.game.hashes.fromCname(v);}}) : null;
+    const sdkContainers = containers ? Object.freeze(Object.fromEntries(Object.entries(containers).filter(([k])=>k!=="createJobQueue"&&k!=="createFileStreamFactory"))) : null;
+    const jobScheduler = clientTicks
+      // https://docs.cyber.mp/reference/client/api/global/mpclient/#settick (one-shot: cleared on first frame)
+      ? {schedule:fn=>{const h={id:null,done:false};h.id=mp.setTick(()=>{if(h.done)return;h.done=true;try{mp.clearTick(h.id);}catch(_){}fn();});return h;},
+         cancel:h=>{if(h&&!h.done){h.done=true;mp.clearTick(h.id);}}}
+      // https://docs.cyber.mp/guides/recipes/hotreload/ (server setTimeout)
+      : serverTimers ? {schedule:fn=>setTimeout(fn,0),cancel:id=>clearTimeout(id)} : null;
+    const runtimeInfo=()=>Object.freeze({side,host:"CyberMP",version:VERSION,gameVersion:natives?.gameVersion.get()??null,gameVersionStatus:natives?.gameVersion.status()??"unavailable"});
     function makeSdk(entry) {
-      const emit=(level,handle,message,args)=>{
+      const levelNames={Trace:"trace",Debug:"debug",Info:"info",Warn:"warn",Error:"error",Critical:"critical"};
+      const pluginSink=sinks?sinks.forPlugin(entry.info.id):null;
+      const emit=(name,level,handle,message,args)=>{
         if(handle!==entry.info.id) throw Error("Invalid plugin handle");
         const text = args === undefined ? String(message) : formatLogMessage(message, args);
+        // Server with config/fs: per-plugin rotating file + console through the configured level (plugin-logs.js).
+        if(pluginSink){pluginSink.log(levelNames[name],text);return;}
         (log[level]||log.log).call(log, "[RED4ext-MP/"+side+"/"+handle+"] "+text);
       };
       const logger={};
       for(const [name,level] of Object.entries({Trace:"debug",Debug:"debug",Info:"info",Warn:"warn",Error:"error",Critical:"error"})) {
-        logger[name]=(handle,message)=>emit(level,handle,message);
+        logger[name]=(handle,message)=>emit(name,level,handle,message);
         logger[name+"W"]=logger[name];
-        logger[name+"F"]=logger[name+"WF"]=(handle,format,...args)=>emit(level,handle,format,args);
+        logger[name+"F"]=logger[name+"WF"]=(handle,format,...args)=>emit(name,level,handle,format,args);
       }
-      const requireActive=()=>{if(stopped||!active.includes(entry))throw Error("Plugin inactive or resource stopped");};
+      const requireActive=()=>{if(!isLive(entry))throw Error("Plugin inactive or resource stopped");};
+      // CNamePool: one pool per plugin (own quota, Clear only touches the caller's names), emptied at unload.
+      const pool = hashing ? hashing.createNamePool({hostHashes:stageHashes, limit:4096}) : null;
+      if(pool)entry.cleanups.push(()=>pool.Clear());
+      const gated=fn=>(...args)=>{requireActive();return fn(...args);};
+      const namePool = pool ? Object.freeze({capabilities:pool.capabilities, Add:gated(pool.Add), Get:gated(pool.Get), Has:gated(pool.Has),
+        Size:gated(pool.Size), Clear:gated(()=>pool.Clear())}) : null;
+      const sdkHashing = hashing ? Object.freeze({...hashing, namePool}) : null;
       const requireClient=()=>{if(side!=="client")throw Error("Game natives are client-only");requireActive();};
       const queueStage=(name,fn)=>{
         requireClient();
@@ -430,7 +474,7 @@ const RED4extMP = (() => {
       const onStage=(name,fn)=>{queueStage(name,fn);return true;};
       const requireStage=(allowed)=>{
         requireClient();
-        if(!allowed.some(s=>stagesSeen.has(s)))throw Error("Game stage not ready");
+        stageReady(allowed);
       };
       const checkHandle=h=>{if(h!==entry.info.id)throw Error("Invalid plugin handle");};
       const keyString=v=>{if(typeof v!=="string"||!v.length)throw Error("Expected nonempty native name");return v;};
@@ -438,19 +482,64 @@ const RED4extMP = (() => {
         if(typeof owner?.[name]!=="function")throw Error("CyberMP API unavailable: "+name);
         return owner[name](...args);
       };
+      // Named hooks: https://docs.cyber.mp/guides/client/observes/ and https://docs.cyber.mp/guides/client/overrides/
+      // Every live token is recorded (bounded: new hooks over the limit are refused), so Detach-by-target and the
+      // unload cleanup below always find it. With isolatePlugins one plugin can unload while the runtime keeps running.
+      const hookTargets=new Map(), holders=new Map(); // token -> {cls,method,mode}; token -> original holder
       const hook = (mode, cls, method, fn) => {
         requireClient();
         keyString(cls);
         keyString(method);
-        return namedHooks.attach(entry, mode, cls, method, fn, install => {
+        if(hookTargets.size>=1024)throw Error("Hook limit reached (1024 per plugin)");
+        const token = namedHooks.attach(entry, mode, cls, method, fn, install => {
           if (!stagesSeen.has('onInit')) return queueStage('onInit', install);
           install();
           return null;
         });
+        hookTargets.set(token,{cls,method,mode});
+        return token;
       };
-      const detach = (handle, token) => {
+      const release=token=>{
+        const ok=namedHooks?.detach(entry,token)??false;
+        if(hookTargets.has(token)){
+          hookTargets.delete(token);
+          const holder=holders.get(token);
+          if(holder){holders.delete(token);try{holder.call=null;}catch(_){}}
+        }
+        return ok;
+      };
+      // Unload: drop every binding (observers go inert, a pending onInit install is cancelled, the override slot is freed).
+      if(namedHooks)entry.cleanups.push(()=>{for(const t of [...hookTargets.keys()])release(t);});
+      const v1Modes={before:"observeBefore",after:"observeAfter",override:"override"};
+      const hostModes=new Set(Object.values(v1Modes));
+      // v1 Hooking::Attach(handle, target, detour, original): target is {className, methodName, mode} instead of an
+      // address; `original` is a writable holder whose .call(...) continues into the original method (override only).
+      const attach=(h,target,fn,original)=>{
+        checkHandle(h);
+        if(!target||typeof target!=="object"||!own(v1Modes,target.mode))throw Error("Address-based Attach unavailable; specify {className,methodName,mode}");
+        const mode=v1Modes[target.mode];
+        if(original===undefined||original===null)return hook(mode,target.className,target.methodName,fn);
+        if(typeof original!=="object"||Object.isFrozen(original))throw Error("Attach: original must be a writable object holder");
+        if(mode!=="override")throw Error("Attach: original is only available for override hooks");
+        if(typeof fn!=="function"||asyncKinds.includes(fn.constructor?.name))throw Error("Invalid synchronous hook");
+        const stack=[];
+        const token=hook(mode,target.className,target.methodName,(...args)=>{stack.push(args[args.length-1]);try{return fn(...args);}finally{stack.pop();}});
+        holders.set(token,original);
+        original.call=(...args)=>{if(!stack.length)throw Error("original is only callable during the hooked call");return stack[stack.length-1](...args);};
+        return token;
+      };
+      // v1 Hooking::Detach(handle, target): every hook of this plugin at {className, methodName, mode?}, or one token.
+      const detach = (handle, target) => {
         checkHandle(handle);
-        return namedHooks?.detach(entry, token) ?? false;
+        if(typeof target==="number"||typeof target==="bigint")throw Error("Address-based Detach unavailable; specify {className,methodName,mode?} or a hook token");
+        if(target&&typeof target==="object"){
+          const wanted=target.mode===undefined?null:own(v1Modes,target.mode)?v1Modes[target.mode]:hostModes.has(target.mode)?target.mode:undefined;
+          if(wanted===undefined)return false;
+          let count=0;
+          for(const [token,t] of [...hookTargets])if(t.cls===target.className&&t.method===target.methodName&&(wanted===null||t.mode===wanted)&&release(token))count++;
+          return count>0;
+        }
+        return release(target);
       };
       const tweakMethods={GetFlat:"getFlat",GetRecord:"getRecord",GetRecords:"getRecords",Query:"query",SetFlat:"setFlat",SetFlats:"setFlats",SetFlatNoUpdate:"setFlatNoUpdate",Update:"updateRecord",UpdateRecord:"updateRecord",CreateRecord:"createRecord"};
       const tweak={};
@@ -458,7 +547,16 @@ const RED4extMP = (() => {
       const hashes={};
       for(const name of ["toCname","fromCname","toResref","fromResref","toTweakdbid","fromTweakdbid"])hashes[name]=v=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game.hashes,name,[keyString(v)]);};
       const types=new Map();
-      const registerType=(name,kind)=>{requireActive();keyString(name);if(types.has(name)&&types.get(name)!==kind)throw Error("Conflicting type annotation");types.set(name,kind);return true;};
+      const registerType=(name,kind)=>{
+        requireActive();keyString(name);
+        if(types.has(name)&&types.get(name)!==kind)throw Error("Conflicting type annotation");
+        types.set(name,kind);
+        // Global, upstream-shaped list (diagnostics and tools/script-report.cjs only; there is no compiler).
+        if(scriptRegistry&&/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)&&name.length<=256)scriptRegistry[kind==="neverRef"?"RegisterNeverRefType":"RegisterMixedRefType"](name);
+        return true;
+      };
+      const scriptView=scriptRegistry?scriptRegistry.forPlugin(entry,requireActive):null;
+      if(scriptRegistry)entry.cleanups.push(()=>scriptRegistry.removePlugin(entry.info.id));
       const rtti=valueRegistry.forPlugin(entry,requireActive);
       const {eventApi,stateApi}=pluginState.forPlugin(entry,rtti,requireActive);
       const entityKinds={player:["Player","players"],vehicle:["Vehicle","vehicles"],ped:["Ped","peds"],object:["Object","objects"]};
@@ -494,76 +592,127 @@ const RED4extMP = (() => {
         on: onStage,
         Add(handle, type, handlers) {
           checkHandle(handle);
-          requireClient();
-          return registerGameState(entry, type, handlers, onStage);
+          if (client) {
+            requireClient();
+            return registerGameState(entry, type, handlers, onStage);
+          }
+          // Server: StateSystem port (src/game-state-system.js) driven by setTimeout ticks.
+          requireActive();
+          if (!serverStates) throw Error('Server game states unavailable');
+          return serverStates.add(entry, type, handlers);
         }
       };
-      return Object.freeze({
-        apiVersion:API_VERSION, version:VERSION, runtime:"CyberMP", side, logger:Object.freeze(logger),
-        config:Object.freeze({...entry.plugin.config}),
-        services:Object.freeze({
-          register(name,fn){
-            if(stopped||!active.includes(entry)||typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name)||typeof fn!=="function")throw Error("Invalid service");
-            const key=entry.info.id+":"+name;if(services.has(key))throw Error("Duplicate service: "+key);
-            services.set(key,{entry,fn});entry.cleanups.push(()=>services.delete(key));return key;
-          },
-          call(pluginId,name,...args){
-            if(stopped)throw Error("Resource stopped");
-            if(pluginId!==entry.info.id&&!(entry.info.dependencies||[]).includes(pluginId))throw Error("Undeclared dependency: "+pluginId);
-            const svc=services.get(pluginId+":"+name);if(!svc)throw Error("Service not found");
-            return svc.fn(...args);
-          }
-        }),
-        rpc:Object.freeze({
-          register(name,options){
-            if(!bridge)throw Error("RPC unavailable");
-            if(stopped||!active.includes(entry))throw Error("Plugin inactive");
-            if(typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name))throw Error("Invalid RPC method name");
-            const remove=bridge.register(entry.info.id+":"+name,options);
-            entry.cleanups.push(remove);return remove;
-          },
-          call(method,payload,player){
-            if(!bridge||stopped||!active.includes(entry))return Promise.reject(Error("RPC unavailable"));
-            return side==="server"?bridge.call(player,method,payload):bridge.call(method,payload);
-          }
-        }),
-        gameStates:Object.freeze(states),
-        capabilities, versions, rtti, entities, events:eventApi, state:stateApi,
-        ecs:ecs?.forPlugin(entry,rtti,requireActive) ?? null,
-        hooking:Object.freeze({
-          Attach:(h,target,fn)=>{checkHandle(h);if(!target||typeof target!=="object"||!["before","after","override"].includes(target.mode))throw Error("Address-based Attach unavailable; specify {className,methodName,mode}");return hook({before:"observeBefore",after:"observeAfter",override:"override"}[target.mode],target.className,target.methodName,fn);},
-          Detach:detach,
-          ObserveBefore:(c,m,f)=>hook("observeBefore",c,m,f),
-          ObserveAfter:(c,m,f)=>hook("observeAfter",c,m,f),
-          Override:(c,m,f)=>hook("override",c,m,f)
-        }),
-        scripts:Object.freeze({
-          Add:(h,path)=>{
-            checkHandle(h);requireActive();
-            if(typeof path!=="string")throw Error("Expected compiled script path");
-            const key=path.replace(/^\.\//,"").replace(/\\/g,"/").replace(/\/$/,"");
-            if(/\.reds$/i.test(key))throw Error("Compile .reds offline first");
-            if(!key.startsWith("assets/")||key.split("/").some(s=>!s||s==="."||s===".."))throw Error("Invalid compiled script path");
-            if(/\.redscripts?$/i.test(key)&&assetSet.has(key))return true;
-            if([...assetSet].some(p=>p.startsWith(key+"/")&&/\.redscripts?$/i.test(p)))return true;
-            throw Error("Compiled script not declared in assets.json");
-          },
-          // Metadata only, cannot register native RTTI types with the actual engine.
-          RegisterNeverRefType:name=>registerType(name,"neverRef"),
-          annotationScope:"plugin-local",
-          RegisterMixedRefType:name=>registerType(name,"mixedRef"),
-          GetRegisteredType:name=>types.get(name),
-          ListRegisteredTypes:()=>Array.from(types,([name,kind])=>({name,kind}))
-        }),
-        game:Object.freeze({
-          GetPlayer:()=>{requireStage(["onGameLoaded"]);return mp.game.GetPlayer();},
-          GetSingleton:name=>{requireStage(["onInit","onGameLoaded"]);return call(mp.game,"getSingleton",[keyString(name)]);},
-          ToVariant:(value,type)=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"toVariant",[value,keyString(type)]);},
-          FromVariant:value=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"fromVariant",[value]);},
-          hashes:Object.freeze(hashes),
-          TweakDB:Object.freeze(tweak)
-        }),
-        onDispose:fn=>{requireActive();if(typeof fn!=="function")throw Error("Invalid cleanup");entry.cleanups.push(fn);}
+      // Job queues (RED4ext JobQueue adaptation, src/sdk-containers.js); every queue stops at plugin unload.
+      const queues=new Set();
+      entry.cleanups.push(()=>{for(const q of [...queues]){try{q.Stop();}catch(e){report(entry,"JobQueue.Stop",e);}}queues.clear();});
+      const jobs=Object.freeze({
+        CreateQueue(handle,opts={}){
+          checkHandle(handle);requireActive();
+          if(!containers||!jobScheduler)throw Error("Job queues unavailable: no documented scheduler");
+          if(!opts||typeof opts!=="object")throw Error("Invalid job queue options");
+          if(queues.size>=32)throw Error("Job queue limit reached");
+          const queue=containers.createJobQueue({...(opts.group!==undefined?{group:opts.group}:{}),...(opts.params!==undefined?{params:opts.params}:{}),
+            schedule:jobScheduler.schedule,cancel:jobScheduler.cancel,report:e=>report(entry,"JobQueue",e)});
+          queues.add(queue);
+          return queue;
+        }
+      });
+      // The factory (and every writer it opened) checks liveness on Open and before each commit: a reference kept
+      // past Main(Load) failure, unload or resourceStop throws instead of writing.
+      let fileStreams=null,streamsDead=false;
+      entry.cleanups.push(()=>{streamsDead=true;fileStreams=null;});
+      const getFileStreams=()=>{
+        if(streamsDead||!isLive(entry)||!capabilities.fileStreams)return null;
+        return fileStreams??=containers.createFileStreamFactory(streams.fs,streams.path,streams.root,entry.info.id,undefined,
+          ()=>{if(streamsDead)throw Error("Plugin inactive or resource stopped");requireActive();});
+      };
+      const installOverride = client && namedHooks && has(game,"override")
+        ? (_owner, cls, method, callback) => { const token = hook("override", cls, method, callback); return () => release(token); }
+        : undefined;
+      const gameNatives = natives ? natives.forPlugin(entry, requireActive, {onStage:queueStage, installOverride}) : null;
+      const rttiSystem = rttiRegistry ? rttiRegistry.forPlugin(entry, requireActive, {report}) : null;
+      const legacyHooking=Object.freeze({
+        Attach:attach,
+        Detach:detach,
+        ObserveBefore:(c,m,f)=>hook("observeBefore",c,m,f),
+        ObserveAfter:(c,m,f)=>hook("observeAfter",c,m,f),
+        Override:(c,m,f)=>hook("override",c,m,f)
+      });
+      const scripts=Object.freeze({
+        Add:(h,path)=>{
+          checkHandle(h);requireActive();
+          if(typeof path!=="string")throw Error("Expected compiled script path");
+          const key=path.replace(/^\.\//,"").replace(/\\/g,"/").replace(/\/$/,"");
+          if(/\.reds$/i.test(key))throw Error("Compile .reds offline first");
+          if(!key.startsWith("assets/")||key.split("/").some(s=>!s||s==="."||s===".."))throw Error("Invalid compiled script path");
+          const declared=(/\.redscripts?$/i.test(key)&&assetSet.has(key))||[...assetSet].some(p=>p.startsWith(key+"/")&&/\.redscripts?$/i.test(p));
+          if(!declared)throw Error("Compiled script not declared in assets.json");
+          // The global registry's verdict is the result (false at its 1024-entry limit), never a silent success.
+          if(scriptView&&scriptView.Add(h,key)!==true)return false;
+          return true;
+        },
+        // Metadata only, cannot register native RTTI types with the actual engine.
+        RegisterNeverRefType:name=>registerType(name,"neverRef"),
+        annotationScope:"plugin-local",
+        RegisterMixedRefType:name=>registerType(name,"mixedRef"),
+        GetRegisteredType:name=>types.get(name),
+        ListRegisteredTypes:()=>Array.from(types,([name,kind])=>({name,kind})),
+        GetGlobalRefType:name=>scriptRegistry?scriptRegistry.GetRefType(name):types.get(name),
+        ListScripts:()=>scriptRegistry?scriptRegistry.List():[]
+      });
+      return createPluginLoader.makeSdkTable({
+        // v0.1 contract kept: sdk.runtime === "CyberMP". The upstream v1 Sdk::runtime value lives in runtimeVersion.
+        runtime:"CyberMP",
+        logger:Object.freeze(logger), hooking:legacyHooking, gameStates:Object.freeze(states), scripts,
+        extras:{
+          apiVersion:API_VERSION, version:VERSION, host:"CyberMP", side,
+          // Upstream v1 Sdk::runtime (const SemVer*): product version of the running game (Runtime.hpp rule, 2.50 -> 2.5.0),
+          // known after onGameLoaded on the client; null before, for hotfix builds (no documented product SemVer) and on the server.
+          get runtimeVersion(){return natives?.gameVersion.sdkRuntimeSemVer() ?? null;},
+          // MP extra: the game's FileVer (what PluginInfo.runtime is compared with), same lifetime as runtimeVersion.
+          get runtimeFileVer(){return natives?.gameVersion.get()?.fileVer ?? null;},
+          get runtimeInfo(){return runtimeInfo();},
+          config:Object.freeze({...entry.plugin.config}),
+          services:Object.freeze({
+            register(name,fn){
+              if(!isLive(entry)||typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name)||typeof fn!=="function")throw Error("Invalid service");
+              const key=entry.info.id+":"+name;if(services.has(key))throw Error("Duplicate service: "+key);
+              services.set(key,{entry,fn});entry.cleanups.push(()=>services.delete(key));return key;
+            },
+            call(pluginId,name,...args){
+              if(stopped)throw Error("Resource stopped");
+              if(pluginId!==entry.info.id&&!(entry.info.dependencies||[]).includes(pluginId))throw Error("Undeclared dependency: "+pluginId);
+              const svc=services.get(pluginId+":"+name);if(!svc)throw Error("Service not found");
+              return svc.fn(...args);
+            }
+          }),
+          rpc:Object.freeze({
+            register(name,options){
+              if(!bridge)throw Error("RPC unavailable");
+              if(!isLive(entry))throw Error("Plugin inactive");
+              if(typeof name!=="string"||!/^[a-z][a-z0-9_]{0,31}$/.test(name))throw Error("Invalid RPC method name");
+              const remove=bridge.register(entry.info.id+":"+name,options);
+              entry.cleanups.push(remove);return remove;
+            },
+            call(method,payload,player){
+              if(!bridge||!isLive(entry))return Promise.reject(Error("RPC unavailable"));
+              return side==="server"?bridge.call(player,method,payload):bridge.call(method,payload);
+            }
+          }),
+          capabilities, versions, rtti, entities, events:eventApi, state:stateApi,
+          ecs:ecs?.forPlugin(entry,rtti,requireActive) ?? null,
+          game:Object.freeze({
+            GetPlayer:()=>{requireStage(["onGameLoaded"]);return call(mp.game,"GetPlayer",[]);},
+            GetSingleton:name=>{requireStage(["onInit","onGameLoaded"]);return call(mp.game,"getSingleton",[keyString(name)]);},
+            ToVariant:(value,type)=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"toVariant",[value,keyString(type)]);},
+            FromVariant:value=>{requireStage(["onTweak","onInit","onGameLoaded"]);return call(mp.game,"fromVariant",[value]);},
+            hashes:Object.freeze(hashes),
+            TweakDB:Object.freeze(tweak)
+          }),
+          hashing:sdkHashing, values, containers:sdkContainers, jobs, rttiSystem, natives:gameNatives, nativeEnums,
+          get fileStreams(){return getFileStreams();},
+          onDispose:fn=>{requireActive();if(typeof fn!=="function")throw Error("Invalid cleanup");entry.cleanups.push(fn);}
+        }
       });
     }
     // A stage change or resource stop may be requested inside a plugin callback.
@@ -667,7 +816,15 @@ const RED4extMP = (() => {
         }
       });
     }
-
+    // CyberMP reports the game version only after the world loads (game-natives.js, probe labelled inferred).
+    // Non-independent plugins stay "pending" until then and are unloaded late when they do not match (L6).
+    function checkGameRuntime() {
+      if (!client || !natives) return;
+      try { natives.gameVersion.resolve(); } catch (_) { /* unresolved: pending plugins stay pending */ }
+      try { loader.deferRuntimeCheck(rt => natives.gameVersion.evaluate(rt)); }
+      catch (error) { log.error("[RED4ext-MP] runtime check failed: " + String(error).slice(0, 300)); }
+    }
+    function sessionEvent(name) { if (journal) { try { journal.sessionEvent(name); } catch (_) {} } }
     function dispatch(name) {
       const index = stages.indexOf(name);
       if (index < 0) throw Error('Invalid game stage: ' + name);
@@ -678,10 +835,13 @@ const RED4extMP = (() => {
         if (stopped) return;
         lastStage = index;
         stagesSeen.add(name);
+        sessionEvent(name);
+        if (name === 'onGameLoaded') checkGameRuntime();
         const list = callbacks.get(name) || [];
         callbacks.delete(name);
         for (const {entry, fn} of list) {
           if (stopped) break;
+          if (!isLive(entry)) continue; // unloaded plugins (failed, incompatible) receive no further stages
           try { fn(); } catch (error) { report(entry, name, error); }
         }
       });
@@ -694,15 +854,15 @@ const RED4extMP = (() => {
       if (!deliveringLifecycle) finishStop();
     }
     function finishStop() {
+      sessionEvent('resourceStop');
       for (const leave of openStates) leave();
       for (const shutdown of shutdownStates.splice(0).reverse()) shutdown();
-      for(const entry of active.splice(0).reverse()){
-        try{entry.plugin.Main(entry.info.id,EMainReason.Unload,entry.sdk);}catch(e){report(entry,"Unload",e);}
-        for(const fn of entry.cleanups.splice(0).reverse()){try{fn();}catch(e){report(entry,"Dispose",e);}}
-        entry.state="unloaded";
-      }
+      // StateSystem::Shutdown runs before the plugins unload, otherwise their Shutdown callbacks are gone.
+      if (serverStates) { try { serverStates.shutdown('resourceStop'); } catch (_) {} }
+      loader.unloadAll();
       namedHooks?.clear();
-      callbacks.clear();services.clear();pluginState.stop();valueRegistry.clear();ecs?.stop();
+      natives?.stop();
+      callbacks.clear();services.clear();pluginState.stop();valueRegistry.clear();ecs?.stop();rttiRegistry?.clear();
     }
     function start(){
       if(stopped||started)throw Error("Runtime already used");
@@ -710,19 +870,41 @@ const RED4extMP = (() => {
       started=true;
       try{
         ecs?.start();
-        for(const entry of order){
-          entry.sdk=makeSdk(entry); active.push(entry);entry.state="loading";
-          const result=entry.plugin.Main(entry.info.id,EMainReason.Load,entry.sdk);
-          if(result===false||(result&&typeof result.then==="function"))throw Error("Plugin load failed: "+entry.info.id);
-          if(stopped)return;
-          entry.state="active";
+        let failure=null;
+        loader.loadAll(order,{makeSdk,
+          onFailed:(entry,error)=>{if(failure===null)failure={entry,error};},
+          isStopped:()=>stopped||(!isolatePlugins&&failure!==null)});
+        if(stopped)return;
+        if(failure&&!isolatePlugins){
+          const e=failure.error;
+          throw e&&typeof e==="object"&&e.message!=="Main returned false"&&!/^dependency not active/.test(e.message)?e:Error("Plugin load failed: "+failure.entry.info.id);
         }
       }catch(e){stop();throw e;}
+      // RTTIRegistrator: every register callback, then every post-register callback, once all plugins ran Main(Load)
+      // (upstream runs them when the engine initializes RTTI, after plugins load). Callback errors go through report();
+      // callbacks added later run immediately. A stop requested inside a callback is finished after the pass.
+      if(rttiRegistry)deliverLifecycle(()=>{try{rttiRegistry.seal();}catch(e){log.error("[RED4ext-MP] RTTI seal failed: "+String(e).slice(0,300));}});
+      if(stopped)return;
+      if(serverStates){
+        // No engine stages on the server: BaseInitialization and Initialization run one synchronous pass each
+        // right after loading, then Running is driven by setTimeout ticks until resourceStop (Shutdown).
+        for(const type of [EGameStateType.BaseInitialization,EGameStateType.Initialization,EGameStateType.Running]){if(stopped)break;serverStates.enter(type);}
+      }
       if(side==="client") {
         try{for(const name of stages){if(stopped)break;mp.game[name](()=>dispatch(name));}}catch(e){stop();throw e;}
       }
     }
-    return Object.freeze({start,stop,dispatch,diagnostics:()=>({side,version:VERSION,started,stopped,capabilities:{...capabilities},registry:valueRegistry.counts(),ecs:ecs?.counts() ?? null,replication:pluginState.counts(),stages:[...stagesSeen],plugins:[...registry.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state})),errors:errors.map(e=>({...e}))}),list:()=>active.map(e=>({...e.info})),get stopped(){return stopped;}});
+    const isActive=e=>e.state==="active"||e.state==="loading";
+    return Object.freeze({start,stop,dispatch,diagnostics:()=>({side,version:VERSION,started,stopped,capabilities:{...capabilities},
+      registry:valueRegistry.counts(),ecs:ecs?.counts() ?? null,replication:pluginState.counts(),stages:[...stagesSeen],
+      plugins:entries.map(e=>({id:e.info.id,version:e.info.version,state:e.state})),errors:errors.map(e=>({...e})),
+      incompatible:loader.getIncompatiblePlugins(),rejected:loader.getRejected(),
+      faults:journal?journal.list():[],sessionEvents:journal?journal.sessionEvents():[],
+      config:loaderConfig&&typeof createLoaderConfig==="function"?(()=>{try{return [...createLoaderConfig().describe(loaderConfig)];}catch(_){return null;}})():null,
+      gameVersion:natives?natives.diagnostics():null,runtimeInfo:runtimeInfo(),
+      gameStates:serverStates?serverStates.counts():null,scripts:scriptRegistry?scriptRegistry.Snapshot():null,
+      rttiSystem:rttiRegistry?rttiRegistry.counts():null,logs:sinks?sinks.counts():null}),
+      list:()=>order.filter(isActive).map(e=>({...e.info})),get stopped(){return stopped;}});
   }
   return Object.freeze({createRuntime,EMainReason,EGameStateType,API_VERSION,VERSION,versions});
 })();

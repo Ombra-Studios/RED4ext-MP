@@ -1,7 +1,9 @@
 const bridge=RED4extMPBridge.createClient(mp);
 let runtime;
 try {
-  runtime = RED4extMP.createRuntime({side:"client",mp,plugins,assets:packagedAssets,bridge});
+  // Per-plugin isolation as upstream PluginSystem. No config file is packaged for the client and it has no documented
+  // filesystem: loader config defaults (all plugins enabled, none ignored), console logging, no log files.
+  runtime = RED4extMP.createRuntime({side:"client",mp,plugins,assets:packagedAssets,bridge,isolatePlugins:true});
   mp.events.on("resourceStop", () => { runtime.stop(); bridge.stop(); });
   runtime.start();
 } catch (error) {

@@ -1,8 +1,8 @@
-// Add this object to the array in src/client-plugins.js; rebuild afterward.
+// Add this object to the array in src/client-plugins.js; rebuild afterward. As a plugins/<id>/client.js file, keep only the object expression in parentheses.
 // Example: read an explicitly chosen TweakDB flat and observe a named method.
 // No game state is modified by default.
 const examplePlugin = {
-  Query:()=>({id:"example_native",name:"Native Example",author:"Ombra-Net",version:"1.0.0",dependencies:["mp_client"]}),
+  Query:()=>({id:"example_native",name:"Native Example",author:"Ombra-Net",version:"1.0.0",sdk:"1.0.0",runtime:"independent",dependencies:["mp_client"]}),
   Supports:()=>1,
   Main(handle, reason, sdk) {
     if (reason===0) {
