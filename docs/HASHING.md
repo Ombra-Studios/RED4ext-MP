@@ -65,7 +65,7 @@ Elementele din [inventarul SDK](sdk-inventory.json) documentate aici (verificate
 | `sdk.hashing.CStringHash` | real | — |
 | `sdk.hashing.CName` | real | — |
 | `sdk.hashing.CNamePool.Add` | adaptat | pool local per plugin, nu cel al motorului |
-| `sdk.hashing.CNamePool.Get` | controlat de gazdă | căutarea inversă la gazdă prin mp.game.hashes.fromCname (client) |
+| `sdk.hashing.CNamePool.Get` | controlat de gazdă | căutarea inversă la gazdă prin mp.game.hashes.fromCname (client); client real: confirmat |
 | `sdk.hashing.TweakDBID` | real | construcția din nume (CRC32) |
 | `sdk.hashing.NodeRef` | real | — |
 | `sdk.hashing.ResourcePath` | real | — |

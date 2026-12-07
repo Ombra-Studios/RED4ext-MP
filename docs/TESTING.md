@@ -33,6 +33,15 @@
 - [ ] Într-un runtime de test creat cu `allowTerminate: true`, `sdk.facades.gameengine.Terminate()` închide clientul, iar `StartMainMenu()` revine în meniul principal; resursa livrată refuză `Terminate`.
 - [ ] `sdk.natives.TweakDB.HasQuery("<query existent>")` întoarce `true`; pentru un query gol sau inexistent aruncă `HasQuery unknown`.
 
+## v0.3.1
+- [x] Pe client, în `Main`, `sdk.capabilities.tweakDB` și `sdk.capabilities.scriptGameInstance` sunt `false`; după `onGameLoaded`, `getDiagnostics().capabilities` le arată `true`, la fel ca `pauseEvents`, `gameSystemFacade`, `engineFacade`, `savingLock` și `physicsTrace`. Verificat pe un client real la 2026-12-07 (jocul 2.5): membrii gazdei de care depind steagurile lipsesc în `Main`, iar după încărcare toate cele șapte steaguri au fost `true`. Valoarea steagurilor chiar în `Main` nu a fost citită acolo.
+- [x] Un plugin de client cu `requiresCapabilities: ["scriptGameInstance"]` rămâne activ după `onInit`. Verificat la 2026-12-07, la intrarea pe server și la repornirea resursei, cu un plugin care cere `gameCalls`, `rttiSystem` și `scriptGameInstance`.
+- [ ] Un plugin care cere o capabilitate pe care gazda nu o are apare în `getDiagnostics().incompatible` cu faza `Capabilities`.
+- [x] `mp.exports.red4ext_mp.getDiagnostics()` întoarce pe client un obiect JSON simplu, fără obiecte înghețate. Verificat la 2026-12-07 cu un apel din resursa `red4ext_mp`: 24 de chei, `errors`, `faults`, `rejected` și `incompatible` goale. Apelul dintr-o altă resursă nu a fost măsurat.
+- [ ] `sdk.facades.saveHooks.On("OnGamePaused", fn)` apelat din `Main` nu aruncă. Evenimentul nu poate fi așteptat în multiplayer: la 2026-12-07 `IsGamePaused()` a rămas `false` cu meniul de pauză deschis (vezi [verificarea pe un client real](COMPATIBILITY.md#elemente-controlate-de-gazdă-verificare-pe-un-client-real-15)).
+- [x] Pe un client real, pornește deodată 7 apeluri `sdk.rpc.call`. Cel mult 5 primesc răspuns. Celelalte sunt respinse în mai puțin de o secundă cu `code: "rate_limited"` și `retryAfterMs` între 1 și 1000, niciunul cu `Server timeout`. Același apel reușește după `retryAfterMs`. Înainte de reparație, la 2026-12-07, 2 din 7 se încheiau cu timeout după 5 s. Verificat la 2026-12-07 (jocul 2.5), după repornirea resursei cu lumea încărcată: 5 din 7 au primit răspuns, 2 au fost respinse în 65 ms cu `retryAfterMs` 998, iar același apel a reușit la 1247 ms de la rafală. Măsurat o singură dată; o intrare proaspătă pe server nu a fost măsurată.
+- [ ] Elementele rămase neconfirmate pe un client real: `sdk.natives.New` (cu un build care are catalogul MpClasses), `RegisterNativeFunction` (cu un stub `.redscripts`), `Terminate` cu `allowTerminate`, setterii `sdk.facades.ink`, `TweakDB.SetFlats`, `SetFlatNoUpdate`, `GetRecordsByType` și `Query`.
+
 ## v0.2.0
 - [ ] Prima pornire a serverului creează `data/red4ext_mp/config.toml`, `logs/red4ext_mp.loader-*.log` și câte un log per plugin; liniile „Using the following configuration” apar în logul loaderului.
 - [ ] Setează `plugins.ignored = ["demo_server"]`, repornește și confirmă că pluginul apare în `getDiagnostics().rejected`.

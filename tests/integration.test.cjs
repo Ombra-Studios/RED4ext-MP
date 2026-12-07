@@ -32,7 +32,7 @@ test('Sdk table keeps the v1 members and exposes the SDK modules', () => {
   const {core}=load('server');let sdk;
   const rt=core.createRuntime({side:'server',mp:{},log:quiet,plugins:[P('a',{},(h,r,s)=>{if(!r)sdk=s;})]});rt.start();
   try{
-    assert.equal(core.VERSION,'0.3.0');
+    assert.equal(core.VERSION,'0.3.1');
     assert.ok(Object.isFrozen(sdk));
     for(const k of ['runtime','logger','hooking','gameStates','scripts'])assert.ok(k in sdk,k);
     assert.equal(sdk.runtime,'CyberMP');assert.equal(sdk.runtimeVersion,null);assert.equal(sdk.runtimeFileVer,null);assert.equal(sdk.host,'CyberMP');assert.equal(sdk.runtimeInfo.gameVersionStatus,'unavailable');

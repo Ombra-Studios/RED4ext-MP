@@ -208,16 +208,27 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     RUNTIME, RUNTIME_VERSION_2_50:RUNTIME_2_50, RUNTIME_VERSION_INDEPENDENT:INDEPENDENT, parsePatch
   });
 
-  const capabilities = Object.freeze({
-    gameCalls: client && hostRef(game),
-    scriptGameInstance: client && hostRef(game?.ScriptGameInstance),
-    variants: client && has(game, 'toVariant') && has(game, 'fromVariant'),
-    localVariants: !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
-    nativeFunctionBinding: client && has(game, 'override'),
-    systemUpdate: client && has(mp, 'setTick') && has(mp, 'clearTick'),
-    launchParameters: client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
-    tweakDB: client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
-    gameVersion: client && (probes.length > 0 || (defaultProbe && typeof game?.inkMenuScenario === 'function')) ? 'deferred' : false
+  // Every flag is an accessor that reads the host when it is read. CyberMP binds mp.game.TweakDB at onTweak and the game
+  // classes and globals (ScriptGameInstance, inkMenuScenario, ...) at onInit (DOC.lifecycle: "onInit - Game classes
+  // bound"), also when the resource restarts in a loaded world; only the bridge helpers exist when the script starts.
+  // Measured on a real client (game 2.5): a value computed here once stayed false for scriptGameInstance and tweakDB
+  // although the calls worked after the world loaded. A flag is therefore false before its stage and true afterwards.
+  const liveFlags = defs => {
+    const flags = {};
+    for (const [name, get] of Object.entries(defs)) Object.defineProperty(flags, name, {enumerable:true, get});
+    return Object.freeze(flags);
+  };
+  const capabilities = liveFlags({
+    gameCalls: () => client && hostRef(game),
+    scriptGameInstance: () => client && hostRef(game?.ScriptGameInstance),
+    variants: () => client && has(game, 'toVariant') && has(game, 'fromVariant'),
+    localVariants: () => !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
+    nativeFunctionBinding: () => client && has(game, 'override'),
+    systemUpdate: () => client && has(mp, 'setTick') && has(mp, 'clearTick'),
+    launchParameters: () => client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
+    tweakDB: () => client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
+    // 'deferred' once a probe can run: an embedder chain, or the default probe when the inkMenuScenario class is bound.
+    gameVersion: () => client && (probes.length > 0 || (defaultProbe && typeof game?.inkMenuScenario === 'function')) ? 'deferred' : false
   });
 
   // Cleanup tracking: a manual unregister also removes its entry from entry.cleanups.
@@ -652,7 +663,10 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
         if (r.length) return true;
         throw Error('TweakDB.HasQuery unknown: query returned no ids (empty or missing query)');
       },
-      CreateRecord(id, typeOrValue) { if (typeof typeOrValue !== 'string' || !typeOrValue.length) throw Error('Expected record type or source path'); return tweakCall('createRecord', [id, typeOrValue]); },
+      // createRecord(key, typeName): the CyberMP Lua reference documents TweakDB:CreateRecord(recordId, typeName) and a separate
+      // CloneRecord; the JS interface only has createRecord. On a real client (game 2.5) the full engine type name
+      // ("gamedataConsumableItem_Record") is accepted, the short name and the path of an existing record return false.
+      CreateRecord(id, typeName) { if (typeof typeName !== 'string' || !typeName.length) throw Error('Expected record type name'); return tweakCall('createRecord', [id, typeName]); },
       UpdateRecord: id => tweakCall('updateRecord', [id]),
       SetFlat: (id, value) => tweakCall('setFlat', [id, value]),
       SetFlats(id, list) { if (!Array.isArray(list)) throw Error('Expected array for setFlats'); return tweakCall('setFlats', [id, list]); },

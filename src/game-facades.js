@@ -78,26 +78,37 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
   const VKEYS = {v:['x','y'], m:['left','top','right','bottom'], c:['Red','Green','Blue','Alpha']};
   const getterOf = k => (k === 'Visible' || k === 'Interactive' ? 'Is' : 'Get') + k;
 
-  const S0 = client ? sgi() : null;
-  const ticks = client && has(mp, 'setTick') && has(mp, 'clearTick');
+  // Every flag is an accessor that reads the host when it is read. CyberMP binds the game classes and globals
+  // (ScriptGameInstance, inkMenuScenario, Vector4, IsEP1, ...) at onInit (https://docs.cyber.mp/guides/client/lifecycle/:
+  // "onInit - Game classes bound"), also when the resource restarts in a loaded world; when the script starts only the
+  // bridge helpers and mp.setTick exist. Measured on a real client (game 2.5): values computed here once stayed false for
+  // trace, engineGlobals, gameSystems, pauseEvents and savingLock although the calls worked after the world loaded.
+  const ticks = () => client && has(mp, 'setTick') && has(mp, 'clearTick');
   // Constructor present; the handler and its methods are checked on each use (natives only after the world loads).
-  const scenarioCtor = client && typeof game?.inkMenuScenario === 'function';
-  const capabilities = Object.freeze({
-    trace: client && has(S0, 'GetSpatialQueriesSystem') && typeof game?.Vector4 === 'function',
-    engineGlobals: client && ['IsEP1','IsFinal','GetGameInstanceFromEngine'].every(n => has(game, n)),
-    engineTime: client && ['GetEngineTime','GetSimTime','GetFrameNumber'].every(n => has(S0, n)),
-    displayResolution: client && has(game, 'getDisplayResolution'),
-    terminate: scenarioCtor && allowTerminate,
-    mainMenu: scenarioCtor,
-    gameSystems: client && hostRef(S0),
-    scriptableSystems: client && has(S0, 'GetScriptableSystemsContainer'),
-    pauseEvents: ticks && scenarioCtor,
-    streamingWorldLoaded: ticks,
-    savingLock: client && has(S0, 'IsSavingLocked'),
-    entities: client && hostRef(game),
-    widgets: client && hostRef(game),
-    serialization: client && hostRef(game)
+  const scenarioCtor = () => client && typeof game?.inkMenuScenario === 'function';
+  const liveFlags = defs => {
+    const flags = {};
+    for (const [name, get] of Object.entries(defs)) Object.defineProperty(flags, name, {enumerable:true, get});
+    return Object.freeze(flags);
+  };
+  const capabilities = liveFlags({
+    trace: () => client && has(sgi(), 'GetSpatialQueriesSystem') && typeof game?.Vector4 === 'function',
+    engineGlobals: () => client && ['IsEP1','IsFinal','GetGameInstanceFromEngine'].every(n => has(game, n)),
+    engineTime: () => client && ['GetEngineTime','GetSimTime','GetFrameNumber'].every(n => has(sgi(), n)),
+    displayResolution: () => client && has(game, 'getDisplayResolution'),
+    terminate: () => scenarioCtor() && allowTerminate,
+    mainMenu: () => scenarioCtor(),
+    gameSystems: () => client && hostRef(sgi()),
+    scriptableSystems: () => client && has(sgi(), 'GetScriptableSystemsContainer'),
+    pauseEvents: () => ticks() && scenarioCtor(),
+    streamingWorldLoaded: () => ticks(),
+    savingLock: () => client && has(sgi(), 'IsSavingLocked'),
+    entities: () => client && hostRef(game),
+    widgets: () => client && hostRef(game),
+    serialization: () => client && hostRef(game)
   });
+  // True once the stage that binds the game classes was dispatched: only then does a missing class mean "not there".
+  const classesBound = () => { try { requireStage(['onInit', 'onGameLoaded']); return true; } catch (_) { return false; } };
 
   let stopped = false;
   let terminating = false; // latched after a successful ExitGame request, never reset
@@ -127,7 +138,8 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
   const WATCH_LIMIT = 512, WATCH_LIMIT_PER_PLUGIN = 64;
   const watchers = new Set(), perPlugin = new WeakMap();
   let tickId = null, frame = 0;
-  const pause = {status:capabilities.pauseEvents ? 'idle' : 'unavailable', paused:null}, stream = {status:'idle', state:null};
+  // pause.status is idle | active | failed here; diagnostics() reports 'unavailable' while idle without the host members.
+  const pause = {status:'idle', paused:null}, stream = {status:'idle', state:null};
   const kindCount = kind => { let n = 0; for (const w of watchers) if (w.kind === kind) n++; return n; };
   function emit(kind, hook, onlyInitial) {
     for (const w of [...watchers]) {
@@ -198,7 +210,10 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
     if (!isPause && hook !== 'OnStreamingWorldLoaded') throw Error('Unknown IGameSystem hook: ' + hook);
     const kind = isPause ? 'pause' : 'stream', state = isPause ? pause : stream;
     if (!capabilities.streamingWorldLoaded) throw Error('CyberMP API unavailable: setTick');
-    if (isPause && !capabilities.pauseEvents) throw Error('CyberMP API unavailable: inkMenuScenario');
+    // The inkMenuScenario class is bound at onInit. Before that stage its absence says nothing, so a pause watcher
+    // registered early (in Main, as upstream systems register their hooks) is accepted and the first poll after the world
+    // loads decides: a constructor still missing then fails the pause state and is reported to every observer.
+    if (isPause && classesBound() && !capabilities.pauseEvents) throw Error('CyberMP API unavailable: inkMenuScenario');
     if (state.status === 'failed') throw Error('SaveHooks.' + hook + ' unavailable: host polling failed');
     const mine = perPlugin.get(entry) || 0;
     if (watchers.size >= WATCH_LIMIT) throw Error('SaveHooks registration limit');
@@ -543,6 +558,6 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
   return Object.freeze({
     forPlugin, capabilities, stop, constants:Object.freeze(constants),
     diagnostics: () => ({capabilities:{...capabilities}, engineState:engineState(), terminating, watchers:watchers.size, ticking:tickId !== null,
-      pause:{...pause}, stream:{...stream}})
+      pause:{...pause, status:pause.status === 'idle' && !capabilities.pauseEvents ? 'unavailable' : pause.status}, stream:{...stream}})
   });
 }

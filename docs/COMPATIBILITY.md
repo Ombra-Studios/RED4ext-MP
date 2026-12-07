@@ -1,4 +1,4 @@
-# Matrice de compatibilitate v0.3.0
+# Matrice de compatibilitate v0.3.1
 
 Clasificări folosite: **real** (face același lucru ca upstream), **adaptat** (echivalent onest, diferențele sunt documentate), **controlat de gazdă** (cod real peste un API CyberMP documentat, cu un indicator de capabilitate fals când funcția lipsește), **blocat** (aruncă o eroare clară „unavailable” sau nu există echivalent). Nimic nu întoarce succes fără să fi făcut operația.
 
@@ -288,6 +288,30 @@ Sursa de adevăr este [`sdk-inventory.json`](sdk-inventory.json). Fiecare elemen
 | `sdk.natives.Misc` | layout de memorie al motorului |
 | `sdk.gpuapi` | interne ale renderer-ului; fără API |
 | `sdk.rendering` | interne ale renderer-ului; fără API |
+
+### Elemente controlate de gazdă: verificare pe un client real (15)
+
+Măsurat la 2026-12-07 pe un client CyberMP real (jocul 2.5, FileVer 3.0.88.46235), pe un singur server, cu un plugin de auto-test și cu un plugin de diagnostic care citește valori din joc la cerere. „confirmat” înseamnă că apelul a întors rezultatul așteptat pe acel client; nu spune nimic despre alte versiuni ale jocului sau ale CyberMP. Clasificarea elementelor nu s-a schimbat.
+
+| ID | Rezultat | Ce s-a măsurat |
+|---|---|---|
+| `sdk.hashing.CNamePool.Get` | confirmat | căutarea inversă a întors `PlayerPuppet` și `default` pentru hash-urile lor; `mp.game.hashes` are `fromCname` |
+| `sdk.natives.ExecuteGlobalFunction` | confirmat | `ClampF`, `FloorF`, `AbsF` și `GetPlayer`; funcțiile globale apar ca membri `mp.game` la `onInit` |
+| `sdk.natives.ExecuteFunction` | confirmat | pe jucător: `GetClassName()` a întors `PlayerPuppet`, `IsA("PlayerPuppet")` a întors `true`, `GetEntityID()` a întors un obiect |
+| `sdk.natives.New` | neconfirmat | build-ul testat nu avea catalogul MpClasses, iar `New("Vector4")` a fost refuzat corect. Clientul expune la `onInit`, ca membri `mp.game`, toate cele 19.174 de clase din `@cybermp/client-types` 2.7.1; cele 52 de clase Codeware au puncte în nume (`Codeware.UI.X`), nu liniuțe de subliniere |
+| `sdk.natives.ScriptGameInstance` | confirmat | `GetSystem` pentru `TransactionSystem`, `WorkspotSystem` și `TeleportationFacility`; getter-ul Codeware a fost refuzat. Pe client clasa are 120 de metode statice |
+| `sdk.natives.GetSingleton` | confirmat | `GetSingleton("gameItemID")` a întors un obiect |
+| `sdk.natives.Variant` | confirmat | `ToVariant({x:10,y:20,z:30}, "Vector3")` urmat de `FromVariant` a întors aceleași trei valori |
+| `sdk.natives.RegisterNativeFunction` | neconfirmat | neexercitat: cere un stub `.redscripts` precompilat, iar testul nu suprascrie metode ale jocului |
+| `sdk.natives.IGameSystem.SaveHooks.Pause` | limită a jocului | `IsGamePaused()` se citește și observatorii sunt acceptați, dar jocul nu a intrat în pauză: valoarea a rămas `false` la 0, 100, 250, 500, 1000, 2000 și 5000 ms după `MenuScenario_PauseMenu.OnEnterScenario` și în toate cele 2341 de citiri la 250 ms din 10 minute (două deschideri ale meniului de pauză, două ale meniului hub). `OnGamePaused` și `OnGameResumed` nu au apărut |
+| `sdk.natives.GameVersion` | confirmat | sonda a citit `"2.5"`, adică 2.5.0, FileVer 3.0.88.46235, stare `resolved` |
+| `sdk.tweakdb.Read` | confirmat parțial | `GetRecord`, `TryGetRecord` (o înregistrare inexistentă este recunoscută), `TryGetValue` și `GetFlatValue`; `GetValue`, `GetRecordsByType`, `Query` și `TryQuery` nu au fost exercitate |
+| `sdk.tweakdb.Write` | confirmat parțial | `CreateRecord` reușește doar cu numele complet al tipului (`gamedataConsumableItem_Record`), la `onTweak` și după încărcare; `SetFlat` și `UpdateRecord` pe înregistrarea nouă, cu sursa neschimbată. `SetFlats` și `SetFlatNoUpdate` nu au fost exercitate |
+| `sdk.gameengine.Terminate` | neconfirmat | neexercitat intenționat: fără `allowTerminate`, `Terminate(0)` a fost refuzat înainte de orice apel către joc. Calea handler-ului a fost citită doar prin `IsGamePaused`; `ExitGame` nu a fost apelat |
+| `sdk.entity.Entity` | confirmat parțial | pe jucător: `IsA("entEntity")`, `GetEntityID`, `IsAttached`, `GetCurrentAppearanceName`, `GetWorldTransform`. Extensia `GetMorphWeights` lipsește pe `PlayerPuppet` (există `GetMorphTargets` și `ApplyMorphTarget`) |
+| `sdk.ink.Widgets` | confirmat parțial | doar citirea: rădăcina și 24 din 24 de getteri, pe un controler de meniu (`MenuHubGameController`) și pe unul de HUD (`StaminabarWidgetGameController`). Niciun `Set*` nu a fost apelat |
+
+Elemente pe rezultat: confirmat 7, confirmat parțial 4, limită a jocului 1, neconfirmat 3.
 
 ## Extensii MP și infrastructură
 

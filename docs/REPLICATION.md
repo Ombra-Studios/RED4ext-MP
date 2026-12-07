@@ -61,7 +61,9 @@ per runtime, 32 watch-uri în total, 128 canale pe server. Fiecare watch are o c
 cerere după terminarea anterioară. Pause (funcția returnată de Poll) păstrează
 cache, Stop îl elimină; unload curăță automat. Poll folosește bugetul RPC existent
 de 5 cereri/s/jucător împreună cu celelalte pluginuri. Ajustează intervalele și
-evită burst-uri. Demo face Sync o dată implicit; setează pollState=true în
+evită burst-uri. Un Sync peste acest buget este refuzat imediat de server (eroare cu
+`code: "rate_limited"`, vezi [Limita de cereri](PLUGIN-MODULES.md#limita-de-cereri)) și, ca orice
+refuz, golește cache-ul; Poll încearcă din nou la intervalul următor. Demo face Sync o dată implicit; setează pollState=true în
 configurația client din plugins.json înainte de build pentru polling.
 
 Snapshot limitat la 32 câmpuri, 900 noduri, 6 niveluri de adâncime, 8000 caractere

@@ -6,7 +6,7 @@ Toate accesările host-ului trec printr-un singur helper, `call(owner, name, arg
 
 ## Integrare
 
-Din v0.2.0, `core.js` creează un singur `createGameNatives` per runtime (cu `RED4extMPHashing`, `createSdkValues` și `rttiSystem.system` ca `rtti`) și expune `sdk.natives = natives.forPlugin(entry, requireActive, {onStage: queueStage, installOverride})`. `installOverride` trece prin registrul `named-hooks.js`, deci `RegisterNativeFunction` și `sdk.hooking.Override` împart același slot (al doilea primește „already registered”). `natives.stop()` rulează la `resourceStop`. Capabilitățile `gameCalls`, `scriptGameInstance`, `variants`, `nativeFunctionBinding`, `systemUpdate` și `launchParameters` sunt copiate în `sdk.capabilities`; `gameVersion` este acolo mereu `false` (versiunea se află abia după `onGameLoaded`, vezi `diagnostics().gameVersion`, al cărui `capabilities.gameVersion` devine `true` doar după o rezolvare reușită).
+Din v0.2.0, `core.js` creează un singur `createGameNatives` per runtime (cu `RED4extMPHashing`, `createSdkValues` și `rttiSystem.system` ca `rtti`) și expune `sdk.natives = natives.forPlugin(entry, requireActive, {onStage: queueStage, installOverride})`. `installOverride` trece prin registrul `named-hooks.js`, deci `RegisterNativeFunction` și `sdk.hooking.Override` împart același slot (al doilea primește „already registered”). `natives.stop()` rulează la `resourceStop`. Capabilitățile `gameCalls`, `scriptGameInstance`, `variants`, `nativeFunctionBinding`, `systemUpdate` și `launchParameters` apar și în `sdk.capabilities`, citite tot din gazdă la fiecare acces (vezi [Capabilități](#capabilități-nativescapabilities-obiect-înghețat-cu-valori-vii)); `gameVersion` este acolo mereu `false` (versiunea se află abia după `onGameLoaded`, vezi `diagnostics().gameVersion`, al cărui `capabilities.gameVersion` devine `true` doar după o rezolvare reușită).
 
 În v0.3.0, `core.js` mai transmite `flatValues` (`FlatValues` din `src/engine-layouts.js`, pentru `TweakDB.GetDefaultFlatValue`) și înlocuiește `ExecuteStaticFunction`, `GetClass` și `New` cu funcțiile din `src/natives-classes.js`. Fără acel modul în bundle, cele trei funcții aruncă `... unavailable: natives-classes not wired`.
 
@@ -25,19 +25,23 @@ const api = natives.forPlugin(entry, requireActive, {onStage, installOverride});
 
 Pe server, toate funcțiile native aruncă `Game natives are client-only`. Excepție fac ajutoarele pure: constantele `SystemUpdate`, `TweakDB.RecordBaseHash`, `Variant.Local/IsLocal/Extract` pentru variante locale și `gameVersion.evaluate`. `LaunchParameters.*` aruncă `LaunchParameters are client-only on CyberMP`. `gameVersion.resolve()` întoarce `null`, deoarece serverul nu are joc.
 
-## Capabilități (`natives.capabilities`, obiect înghețat)
+## Capabilități (`natives.capabilities`, obiect înghețat cu valori vii)
+
+Fiecare cheie este un accesor care citește gazda în momentul citirii, nu o valoare calculată la crearea runtime-ului. CyberMP leagă `mp.game.TweakDB` la `onTweak`, iar clasele și funcțiile globale ale jocului (`ScriptGameInstance`, `inkMenuScenario`, `GetPlayer` etc.) la `onInit` ([ciclul de viață al clientului](https://docs.cyber.mp/guides/client/lifecycle/)), inclusiv când resursa repornește într-o lume deja încărcată. La pornirea resursei există doar ajutoarele punții (`toVariant`, `fromVariant`, `getSingleton`, `override`, `hashes`) și `mp.setTick`. O cheie care depinde de joc este deci `false` înainte de etapa ei și `true` după.
+
+Ordinea a fost măsurată pe un client real (jocul 2.5, 2026-12-07). Până la v0.3.0 inclusiv valorile erau calculate o singură dată, la crearea runtime-ului, iar `scriptGameInstance` și `tweakDB` rămâneau `false` pe un client real, deși apelurile funcționau după încărcarea lumii.
 
 | Cheie | Condiție |
 |---|---|
 | `gameCalls` | client și `mp.game` există |
-| `scriptGameInstance` | `mp.game.ScriptGameInstance` este obiect sau funcție |
+| `scriptGameInstance` | `mp.game.ScriptGameInstance` este obiect sau funcție (legat de gazdă la `onInit`) |
 | `variants` | `mp.game.toVariant` și `mp.game.fromVariant` există |
 | `localVariants` | a fost injectat un `rtti` |
 | `nativeFunctionBinding` | `mp.game.override` există |
 | `systemUpdate` | `mp.setTick` și `mp.clearTick` există |
 | `launchParameters` | `mp.getLauncherSettings` sau `mp.getLauncherSettingsJSON` există |
-| `tweakDB` | cele 9 funcții `mp.game.TweakDB.*` documentate există |
-| `gameVersion` | Valoare fixă: `"deferred"` pe client, `false` pe server. Obiectul înghețat nu se schimbă niciodată. Rezultatul real îl dă `resolve()`, iar doar `diagnostics().capabilities.gameVersion` devine `true` după o rezolvare reușită. |
+| `tweakDB` | cele 9 funcții `mp.game.TweakDB.*` documentate există (legate de gazdă la `onTweak`) |
+| `gameVersion` | `"deferred"` pe client când o sondă poate rula: există un lanț dat de integrator sau, pentru sonda implicită, clasa `mp.game.inkMenuScenario` este legată (de la `onInit`). Altfel `false`, la fel ca pe server. Rezultatul real îl dă `resolve()`, iar doar `diagnostics().capabilities.gameVersion` devine `true` după o rezolvare reușită. |
 
 ## Funcții
 
@@ -128,9 +132,11 @@ Fațadă în stilul SDK peste https://docs.cyber.mp/reference/client/api/natives
 | `GetRecordsByType` | `getRecords(type)` |
 | `Query`, `TryQuery` | `query(id)` |
 | `HasQuery` | `query(id)`: `true` dacă rezultatul are cel puțin un id; altfel aruncă (vezi mai jos) |
-| `CreateRecord` | `createRecord(key, value)` |
+| `CreateRecord` | `createRecord(key, typeName)` |
 | `UpdateRecord` | `updateRecord(id)` |
 | `SetFlat`, `SetFlats`, `SetFlatNoUpdate` | `setFlat`, `setFlats(id, array)`, `setFlatNoUpdate` |
+
+`CreateRecord(id, typeName)`: al doilea argument este numele complet al tipului de înregistrare din motor, de exemplu `gamedataConsumableItem_Record`. Referința Lua a CyberMP descrie `TweakDB:CreateRecord(recordId, typeName)` și, separat, `CloneRecord(newId, sourceId)`; interfața JS documentată are doar `createRecord`, deci clonarea dintr-o înregistrare existentă nu este disponibilă. Verificat pe un client real (jocul 2.5): cu numele complet, `createRecord` întoarce `true` atât la `onTweak`, cât și după încărcarea lumii, iar `SetFlat` și `UpdateRecord` pe înregistrarea nouă funcționează; cu numele scurt (`ConsumableItem`) sau cu calea unei înregistrări existente întoarce `false`.
 
 `RecordBaseHash(type)` = `Murmur3_32(type)` (seed `0x5EEDBA5E`), ca în `TweakDB-inl.hpp`. Necesită `hashing`.
 
@@ -149,7 +155,7 @@ Sonda implicită (opțiunea `versionProbes` lipsă sau `null`) citește, după `
 - constructorul `new mp.game.X()` al unei intrări MpClasses este documentat (https://docs.cyber.mp/reference/client/api/global/mpclient/);
 - `inkMenuScenario.GetSystemRequestsHandler()` și `inkISystemRequestsHandler.GetGameVersion()` sunt membri vanilla (`@cybermp/client-types@2.7.1`); Codeware doar apelează primul în corpul staticei sale și adaugă handler-ului numai câmpuri (detalii în [GAME-FACADES](GAME-FACADES.md#handler-ul-de-sistem-inkisystemrequestshandler));
 - un constructor lipsă, un handler `null`, o metodă lipsă, un rezultat care nu e șir nevid de cel mult 64 de caractere sau un Promise duc la starea `failed`, iar `sdk.runtimeVersion` și `sdk.runtimeFileVer` rămân `null` (`sdk.runtime` rămâne `"CyberMP"`);
-- `capabilities.gameVersion` este `"deferred"` când constructorul există, altfel `false`.
+- `capabilities.gameVersion` este `"deferred"` când constructorul există, altfel `false`. Constructorul este legat de gazdă la `onInit`, deci înainte de această etapă valoarea este `false`.
 
 Un integrator poate înlocui sonda implicită prin `createRuntime({gameVersionProbes})` (în fabrică: `versionProbes`): `[]` o dezactivează, iar un tablou de lanțuri, de exemplu `[["GetX", "GetV"]]`, o înlocuiește. Fiecare pas este un getter al `ScriptGameInstance` sau o metodă pe rezultatul pasului anterior, apelate prin accesul generic la native (https://docs.cyber.mp/reference/client/working-with-game-natives/). Un lanț care începe cu un getter din moduri este refuzat la creare (`Mod-provided getter refused`). Resursa livrată (`client-entry.js`) nu setează opțiunea, deci folosește sonda implicită.
 
@@ -328,27 +334,27 @@ Elementele din [inventarul SDK](sdk-inventory.json) documentate aici (verificate
 
 | Id | Clasificare | Observație |
 |---|---|---|
-| `sdk.natives.ExecuteGlobalFunction` | controlat de gazdă | mp.game.<Nume> |
-| `sdk.natives.ExecuteFunction` | controlat de gazdă | metodă pe un obiect al gazdei; staticele și obiectele-clasă din moduri sunt refuzate |
+| `sdk.natives.ExecuteGlobalFunction` | controlat de gazdă | mp.game.<Nume>; client real: confirmat |
+| `sdk.natives.ExecuteFunction` | controlat de gazdă | metodă pe un obiect al gazdei; staticele și obiectele-clasă din moduri sunt refuzate; client real: confirmat |
 | `sdk.natives.ExecuteStaticFunction` | adaptat | doar clase de script vanilla din catalogul MpClasses opt-in; aritate și lungimea tuplului deduse din tipurile 2.7.1 |
 | `sdk.natives.ExecuteStaticFunction.SystemEntries` | blocat | cele 495 de intrări-sistem vanilla sunt instanțe; un apel static ar fi o probă nedocumentată |
 | `sdk.natives.ExecuteStaticFunction.ModEntries` | blocat | clasele și staticele Codeware/TweakXL/ArchiveXL nu sunt documentate pe docs.cyber.mp |
 | `sdk.natives.GetClass` | adaptat | metadate din catalogul MpClasses opt-in; fără offseturi sau flaguri RTTI |
-| `sdk.natives.New` | controlat de gazdă | new mp.game.X(...) și câmpuri verificate; durata de viață a obiectelor nedocumentată |
+| `sdk.natives.New` | controlat de gazdă | new mp.game.X(...) și câmpuri verificate; durata de viață a obiectelor nedocumentată; client real: neconfirmat |
 | `sdk.scripting.Stack` | adaptat | {context, args, result} peste ExecuteFunction/ExecuteStaticFunction; nu este stiva mașinii virtuale |
 | `sdk.scripting.StackFrame` | blocat | cadrele mașinii virtuale de scripturi nu sunt accesibile |
-| `sdk.natives.ScriptGameInstance` | controlat de gazdă | doar getterii documentați; getter-ele din moduri sunt refuzate |
-| `sdk.natives.GetSingleton` | controlat de gazdă | mp.game.getSingleton |
-| `sdk.natives.Variant` | controlat de gazdă | mp.game.toVariant/fromVariant |
+| `sdk.natives.ScriptGameInstance` | controlat de gazdă | doar getterii documentați; getter-ele din moduri sunt refuzate; client real: confirmat |
+| `sdk.natives.GetSingleton` | controlat de gazdă | mp.game.getSingleton; client real: confirmat |
+| `sdk.natives.Variant` | controlat de gazdă | mp.game.toVariant/fromVariant; client real: confirmat |
 | `sdk.natives.Variant.Local` | adaptat | valoare locală validată, nu un Variant al motorului |
-| `sdk.natives.RegisterNativeFunction` | controlat de gazdă | prin mp.game.override pe un stub precompilat |
+| `sdk.natives.RegisterNativeFunction` | controlat de gazdă | prin mp.game.override pe un stub precompilat; client real: neconfirmat |
 | `sdk.natives.SystemUpdate` | real | constante copiate exact |
 | `sdk.natives.UpdateRegistrar` | adaptat | un singur mp.setTick; ordinea reală a motorului nu este accesibilă |
 | `sdk.natives.IGameSystem` | adaptat | corespondență cu etapele CyberMP |
 | `sdk.natives.LaunchParameters` | adaptat | setările launcherului în loc de argv |
-| `sdk.natives.GameVersion` | controlat de gazdă | sonda implicită `GetGameVersion()` prin `new mp.game.inkMenuScenario().GetSystemRequestsHandler()` (membri vanilla), după `onGameLoaded`; getter-ul Codeware rămâne refuzat |
-| `sdk.tweakdb.Read` | controlat de gazdă | mp.game.TweakDB.getFlat/getRecord/getRecords/query |
-| `sdk.tweakdb.Write` | controlat de gazdă | mp.game.TweakDB.createRecord/updateRecord/setFlat* |
+| `sdk.natives.GameVersion` | controlat de gazdă | sonda implicită `GetGameVersion()` prin `new mp.game.inkMenuScenario().GetSystemRequestsHandler()` (membri vanilla), după `onGameLoaded`; getter-ul Codeware rămâne refuzat; client real: confirmat |
+| `sdk.tweakdb.Read` | controlat de gazdă | mp.game.TweakDB.getFlat/getRecord/getRecords/query; client real: confirmat parțial |
+| `sdk.tweakdb.Write` | controlat de gazdă | mp.game.TweakDB.createRecord/updateRecord/setFlat*; client real: confirmat parțial |
 | `sdk.tweakdb.RecordBaseHash` | real | Murmur3_32 al numelui tipului |
 | `sdk.tweakdb.Queries` | blocat | `AddQuery`, `ReplaceQuery`: CyberMP nu documentează `setQuery` sau echivalent |
 | `sdk.tweakdb.Queries.Has` | adaptat | `HasQuery` peste `query()`: `true` sau excepție, niciodată `false` |

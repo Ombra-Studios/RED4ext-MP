@@ -1,4 +1,4 @@
-# RED4ext-MP v0.3.0 — Ombra-Net
+# RED4ext-MP v0.3.1 — Ombra-Net
 Port la nivel de sursă/API, fără DLL-uri, pentru CyberMP (cyber.mp).
 Nu este compilarea RED4ext originală și nici un loader binar universal.
 API MP v1 rămâne la nivel de sursă; vechile pluginuri JS pot fi păstrate în array-urile src. Hookurile returnează token începând cu v0.1.1.
@@ -9,10 +9,22 @@ API MP v1 rămâne la nivel de sursă; vechile pluginuri JS pot fi păstrate în
 3. În `server.toml`, păstrează toate resursele existente și adaugă `"red4ext_mp"` dacă nu exista deja.
 4. Repornește serverul și clientul CyberMP. Nu modifica DLL-urile, launcherul sau anti-cheat-ul.
 5. Verifică logul din server și consola F8: "Loaded server compatibility core", "Game loaded" și "Server status".
-6. Pentru rollback, oprește serverul și reinstalează resursa din versiunea anterioară (v0.2.0).
+6. Pentru rollback, oprește serverul și reinstalează resursa din versiunea anterioară (v0.3.0).
 7. La prima pornire, serverul creează `data/red4ext_mp/config.toml` (valori implicite) și scrie logurile în `data/red4ext_mp/logs/`.
 
 Bundle-urile sunt generate în arhivă. Nu este necesar npm sau RED4ext original pe client.
+
+## Modificări v0.3.1
+
+Versiune de reparații, după rularea pe un client CyberMP real (jocul 2.5, 2026-12-07). Acoperirea rămâne cea din v0.3.0: 113 din 155 pentru RED4ext.SDK.
+
+- **Capabilități legate de gazdă**: CyberMP își leagă membrii jocului pe etape (`mp.game.TweakDB` la `onTweak`, clasele și funcțiile globale la `onInit`), iar steagurile `scriptGameInstance`, `tweakDB`, `pauseEvents`, `engineFacade`, `gameSystemFacade`, `savingLock` și `physicsTrace` erau calculate o singură dată, la pornire, deci rămâneau `false`. Un plugin care cerea unul dintre ele prin `requiresCapabilities` era respins. Acum steagurile sunt citite la fiecare acces, iar cerința este verificată la etapa la care gazda leagă membrul.
+- **`getDiagnostics` pe client**: exportul eșua prin `mp.exports`. Acum întoarce o copie JSON simplă.
+- **Limita RPC**: o cerere peste cele 5 pe secundă ale unui jucător era ignorată fără răspuns, iar apelul aștepta 5 s. Acum este refuzată imediat, iar `sdk.rpc.call` este respins cu `code: "rate_limited"` și `retryAfterMs` ([Limita de cereri](docs/PLUGIN-MODULES.md#limita-de-cereri)).
+- **`TweakDB.CreateRecord`**: documentația, tipurile și mesajul de eroare spun acum că gazda acceptă doar numele complet al tipului (`gamedataConsumableItem_Record`). Comportamentul apelului nu s-a schimbat.
+- **Inventarul SDK**: cele 15 elemente „controlat de gazdă” au rezultatul verificării pe clientul real: 7 confirmate, 4 confirmate parțial, 3 neconfirmate și unul limitat de joc. În multiplayer jocul nu intră în pauză, deci `OnGamePaused` și `OnGameResumed` nu se declanșează. Tabelul este în [COMPATIBILITY.md](docs/COMPATIBILITY.md#elemente-controlate-de-gazdă-verificare-pe-un-client-real-15).
+
+Pentru upgrade de la v0.3.0: înlocuiește resursa și repornește-o. Un plugin care deosebește erorile RPC după mesaj primește acum `Server rate limited` în loc de `Server timeout` pentru o cerere peste limită. Lista completă este în [CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Modificări v0.3.0
 

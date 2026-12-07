@@ -31,7 +31,10 @@ runtime ≠ INDEPENDENT ── runtimeCheck → false ──► incompatibil (fa
   ▼
 SDK < 0.5.0 ──► incompatibil (faza Sdk)
   ▼
-side / requiresCapabilities / minRuntimeVersion / id duplicat ──► incompatibil
+side / minRuntimeVersion / id duplicat ──► incompatibil
+  ▼
+requiresCapabilities ── capabilitate false, decisă acum ──► incompatibil (faza Capabilities)
+  │                  ── capabilitate legată de gazdă la o etapă viitoare ──► acceptat, capabilitiesPending
   ▼
 order(): sortare topologică (dependențele din apeluri register() anterioare sunt rezolvate și ele);
   │      dependență lipsă, ciclu sau versiune în afara intervalului
@@ -42,6 +45,9 @@ loadAll(): pentru fiecare plugin cu toate dependențele active
      ├─ true / undefined ──► „active”
      └─ false / excepție / Promise ──► Main(id, Unload, sdk), curățări în ordine inversă,
                                        stare „failed”, incompatibil (faza Load); dependenții sunt omiși
+  ▼
+(client) la onTweak și la onInit, înaintea callback-urilor etapei: deferCapabilityCheck(etape)
+     capabilitate încă false ──► Main(Unload) mai întâi pentru dependenții activi, apoi pentru plugin (faza Capabilities)
   ▼
 (client) după onGameLoaded: deferRuntimeCheck(evaluate)
      incompatibil ──► Main(Unload) mai întâi pentru dependenții activi, apoi pentru plugin
@@ -130,6 +136,16 @@ aici lista este mai largă, iar câmpul `phase` permite filtrarea la comportamen
   dovedesc incompatibile (dependenții activi sunt descărcați primii). Pe server nu există versiune de joc: un plugin cu
   runtime specific este respins (faza Runtime) dacă `runtimeCheck` nu confirmă explicit compatibilitatea; folosiți
   `"independent"` pentru pluginurile de server.
+- **Momentul verificării capabilităților:** CyberMP leagă `mp.game.TweakDB` la `onTweak`, iar clasele și funcțiile globale
+  ale jocului la `onInit`, după ce pluginurile au fost încărcate. O capabilitate cerută care depinde de ele nu poate fi
+  decisă la pornirea resursei. Opțiunea `capabilityStage(nume)` spune încărcătorului la ce etapă devine decisă o
+  capabilitate (sau `null`, dacă este decisă deja); `core.js` o dă pentru `tweakDB` (`onTweak`) și pentru
+  `scriptGameInstance`, `physicsTrace`, `engineFacade`, `engineTerminate`, `gameSystemFacade`, `pauseEvents`, `savingLock`
+  (`onInit`). Pluginul este încărcat cu `capabilitiesPending`, iar `deferCapabilityCheck(etape)` îl descarcă târziu dacă
+  la etapa respectivă capabilitatea este tot `false` (dependenții activi sunt descărcați primii). Un plugin înregistrat
+  înaintea etapei, dar încărcat abia după ea, este decis de `loadAll()`: dacă îi lipsește capabilitatea, este omis înainte
+  de `Main` (faza Capabilities). Fără `capabilityStage`, pe server și pentru capabilitățile care nu depind de o etapă,
+  cerința se verifică la înregistrare, ca până acum.
 - **Loturi:** `order()` rezolvă dependențele și față de pluginurile înregistrate prin apeluri `register()` anterioare
   (stare `registered`, `loading` sau `active`); `loadAll()` cere în continuare ca dependența să fie activă, deci
   loturile anterioare trebuie încărcate primele.

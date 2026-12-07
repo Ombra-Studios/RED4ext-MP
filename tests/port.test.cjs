@@ -51,10 +51,112 @@ test('bidirectional status exchange and lifecycle readiness',async()=>{
  assert.equal((await s.status(n.player)).ready,false);n.stages.load();assert.equal((await s.status(n.player)).ready,true);
  c.stop();s.stop();await assert.rejects(c.status(),/unavailable/);
 });
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
 test('unknown methods rejected and rate limiting',async()=>{
- const n=network();let count=0,last;const s=bridge.createServer(n.server,{list:()=>[]},{now:()=>0});
- n.player.emit=(k,p)=>{count++;last=p;};for(let i=0;i<10;i++)n.serverHandlers[bridge.REQUEST](n.player,{version:1,id:'a'+i,method:'arbitrary-native'});
- await new Promise(resolve=>setImmediate(resolve));assert.equal(count,5);assert.equal(last.ok,false);s.stop();
+ const n=network(),sent=[];const s=bridge.createServer(n.server,{list:()=>[]},{now:()=>0});
+ n.player.emit=(k,p)=>sent.push([k,p]);for(let i=0;i<10;i++)n.serverHandlers[bridge.REQUEST](n.player,{version:1,id:'a'+i,method:'arbitrary-native'});
+ // The five requests over the limit are answered at once, before any handler has produced a result.
+ assert.deepEqual(sent.map(([k,p])=>[k,p.id,p.ok,p.error,p.code,p.retryAfterMs]),[5,6,7,8,9].map(i=>[bridge.RESPONSE,'a'+i,false,'Rate limited','rate_limited',1000]));
+ await settle();
+ assert.deepEqual(sent.slice(5).map(([,p])=>[p.id,p.ok,p.error,p.code,p.retryAfterMs]),[0,1,2,3,4].map(i=>['a'+i,false,'Request rejected',undefined,undefined]));
+ assert.equal(sent.length,10);s.stop();
+});
+test('a request over the rate limit is refused with the time left in the window and its handler does not run',async()=>{
+ const n=network(),sent=[];let clock=5000,ran=0;
+ const s=bridge.createServer(n.server,{list:()=>[]},{now:()=>clock});
+ s.register('demo:count',{validate:x=>x===null,authorize:()=>true,handler:()=>++ran});
+ n.player.emit=(k,p)=>sent.push(p);
+ const ask=id=>n.serverHandlers[bridge.REQUEST](n.player,{version:1,id,method:'demo:count',payload:null});
+ const refused=()=>sent.filter(p=>p.code!==undefined).map(p=>[p.id,p.ok,p.error,p.code,p.retryAfterMs]);
+ for(let i=0;i<5;i++)ask('w1-'+i);
+ clock=5360;ask('w1-5');clock=5999;ask('w1-6');
+ await settle();
+ assert.equal(ran,5);
+ assert.deepEqual(refused(),[['w1-5',false,'Rate limited','rate_limited',640],['w1-6',false,'Rate limited','rate_limited',1]]);
+ assert.deepEqual(Object.keys(sent.find(p=>p.code!==undefined)).sort(),['code','error','id','ok','retryAfterMs','version']);
+ // The window is the second that starts with the player's first request. Once it ends the budget is whole again.
+ clock=6000;sent.length=0;for(let i=0;i<6;i++)ask('w2-'+i);
+ await settle();
+ assert.equal(ran,10);assert.deepEqual(refused(),[['w2-5',false,'Rate limited','rate_limited',1000]]);
+ // A clock that is not in whole milliseconds still yields a whole delay, rounded up.
+ clock=7000.25;sent.length=0;for(let i=0;i<5;i++)ask('w3-'+i);
+ clock=7400.75;ask('w3-5');
+ assert.deepEqual(refused(),[['w3-5',false,'Rate limited','rate_limited',600]]);
+ s.stop();
+});
+test('refusals are capped per window, unanswerable requests get none, a disconnect or a clock set back opens a new window',()=>{
+ const n=network(),sent=[];let clock=0;
+ const s=bridge.createServer(n.server,{list:()=>[]},{now:()=>clock});
+ n.player.emit=(k,p)=>sent.push(p);
+ const ask=id=>n.serverHandlers[bridge.REQUEST](n.player,{version:1,id,method:'status'});
+ for(let i=0;i<5;i++)ask('s'+i);
+ assert.equal(sent.length,5);assert.ok(sent.every(p=>p.ok===true));
+ // Over the limit, a request that cannot be answered (not an object, wrong version, unusable id, no method) stays
+ // unanswered and does not use up the refusals of the window.
+ sent.length=0;
+ for(const bad of [null,'x',{version:2,id:'v',method:'status'},{version:1,id:'bad id',method:'status'},{version:1,id:'m'}])n.serverHandlers[bridge.REQUEST](n.player,bad);
+ assert.equal(sent.length,0);
+ assert.equal(bridge.RATE_REFUSALS,64);
+ for(let i=0;i<bridge.RATE_REFUSALS+20;i++)ask('f'+i);
+ assert.equal(sent.length,bridge.RATE_REFUSALS);
+ assert.ok(sent.every((p,i)=>p.id==='f'+i&&p.ok===false&&p.code==='rate_limited'&&p.retryAfterMs===1000));
+ // Next window: the budget and the refusals are whole again.
+ clock=1000;sent.length=0;for(let i=0;i<7;i++)ask('n'+i);
+ assert.deepEqual(sent.map(p=>p.code||'ok'),['ok','ok','ok','ok','ok','rate_limited','rate_limited']);
+ // Another player has a window of their own.
+ const other={id:43,sent:[],emit(k,p){this.sent.push(p);}};
+ n.serverHandlers[bridge.REQUEST](other,{version:1,id:'o0',method:'status'});assert.deepEqual(other.sent.map(p=>p.ok),[true]);
+ // A disconnect forgets the window.
+ sent.length=0;n.local.playerDisconnected(42);ask('d0');assert.deepEqual(sent.map(p=>p.ok),[true]);
+ // A clock set back starts a new window. The old one used to stay open until the clock caught up with it.
+ for(let i=0;i<5;i++)ask('p'+i);assert.equal(sent.at(-1).code,'rate_limited');
+ clock=400;sent.length=0;ask('back');assert.deepEqual(sent.map(p=>[p.id,p.ok]),[['back',true]]);
+ // A reply that cannot be sent (the player left) does not break the handler.
+ for(let i=0;i<4;i++)ask('q'+i);
+ n.player.emit=()=>{throw Error('gone');};assert.doesNotThrow(()=>ask('q4'));
+ s.stop();
+});
+test('the client turns a rate limit refusal into an error with code and retryAfterMs, without waiting for the timeout',async()=>{
+ const n=network();let clock=0,ran=0;
+ const s=bridge.createServer(n.server,{list:()=>[]},{now:()=>clock}),c=bridge.createClient(n.client,{timeout:1500});
+ s.register('demo:count',{validate:x=>x===null,authorize:()=>true,handler:()=>++ran});
+ const calls=[];for(let i=0;i<7;i++)calls.push(c.call('demo:count',null).then(value=>({value}),error=>({error})));
+ const out=await Promise.all(calls);
+ assert.deepEqual(out.slice(0,5).map(x=>x.value),[1,2,3,4,5]);
+ for(const {error} of out.slice(5))assert.deepEqual([error.message,error.code,error.retryAfterMs,Object.prototype.toString.call(error)],['Server rate limited','rate_limited',1000,'[object Error]']);
+ assert.equal(ran,5);
+ // After the delay the same call goes through.
+ clock+=out[5].error.retryAfterMs;assert.equal(await c.call('demo:count',null),6);
+ // Any other refusal keeps its message and has no code.
+ const other=await c.call('demo:missing',null).then(()=>null,e=>e);
+ assert.deepEqual([other.message,other.code,other.retryAfterMs],['Server request failed',undefined,undefined]);
+ c.stop();s.stop();
+ // The client alone, against crafted replies: a missing or malformed delay becomes the whole window.
+ const m=network(),c2=bridge.createClient(m.client,{timeout:1500});let req;m.client.events.emitServer=(k,p)=>{req=p;};
+ for(const [delay,expected] of [[undefined,1000],[null,1000],[0,1000],[-5,1000],[1001,1000],[2.5,1000],['300',1000],[1,1],[640,640],[1000,1000]]){
+  const p=c2.call('demo:x',null).then(()=>null,e=>e);
+  m.clientHandlers[bridge.RESPONSE]({version:1,id:req.id,ok:false,error:'Rate limited',code:'rate_limited',retryAfterMs:delay});
+  const e=await p;assert.deepEqual([e.message,e.code,e.retryAfterMs],['Server rate limited','rate_limited',expected],'delay '+String(delay));
+ }
+ // The code only matters on a failure, and only this code.
+ let p=c2.call('demo:x',null).then(v=>v,e=>e);m.clientHandlers[bridge.RESPONSE]({version:1,id:req.id,ok:true,data:7,code:'rate_limited'});assert.equal(await p,7);
+ p=c2.call('demo:x',null).then(()=>null,e=>e);m.clientHandlers[bridge.RESPONSE]({version:1,id:req.id,ok:false,error:'x',code:'other',retryAfterMs:5});
+ const plain=await p;assert.deepEqual([plain.message,plain.code,plain.retryAfterMs],['Server request failed',undefined,undefined]);
+ c2.stop();
+});
+test('sdk.rpc.call hands the rate limit error to the plugin unchanged',async()=>{
+ const n=network();let clock=0,clientSdk;
+ const b=bridge.createServer(n.server,{list:()=>[]},{now:()=>clock}),c=bridge.createClient(n.client,{timeout:1500});
+ const game=n.client.game;game.onInit=()=>{};game.onTweak=()=>{};
+ const server=core.createRuntime({side:'server',mp:n.server,bridge:b,log:quiet,plugins:[plugin('limits',[],(h,r,s)=>{if(!r)s.rpc.register('echo',{validate:x=>typeof x==='number',authorize:()=>true,handler:x=>x});})]});
+ server.start();
+ const client=core.createRuntime({side:'client',mp:n.client,bridge:c,log:quiet,plugins:[plugin('caller',[],(h,r,s)=>{if(!r)clientSdk=s;})]});
+ client.start();
+ try{
+  const out=await Promise.all([1,2,3,4,5,6,7].map(x=>clientSdk.rpc.call('limits:echo',x).then(v=>v,e=>[e.message,e.code,e.retryAfterMs])));
+  assert.deepEqual(out,[1,2,3,4,5,['Server rate limited','rate_limited',1000],['Server rate limited','rate_limited',1000]]);
+  clock+=1000;assert.equal(await clientSdk.rpc.call('limits:echo',8),8);
+ }finally{client.stop();server.stop();c.stop();b.stop();}
 });
 test('reply must originate from target player; disconnect cancels pending',async()=>{
  const n=network(),s=bridge.createServer(n.server,{list:()=>[]},{timeout:1000});let req;n.player.emit=(k,r)=>req=r;
@@ -191,8 +293,13 @@ test('built module demo and resource exports work across mock client/server',asy
  for(const [side,mp] of [['server',n.server],['client',n.client]])vm.runInNewContext(fs.readFileSync(path.join(base,side+'.js'),'utf8'),{mp,console:log,setTimeout,clearTimeout});
  stages.tweak();stages.init();stages.load.forEach(f=>f());
  await new Promise(resolve=>setImmediate(resolve));
- assert.equal(serverExports.getVersion(),'0.3.0');assert.equal(clientExports.getVersion(),'0.3.0');
+ assert.equal(serverExports.getVersion(),'0.3.1');assert.equal(clientExports.getVersion(),'0.3.1');
  assert.equal(serverExports.getCapabilities().namedHooks,false);assert.equal(clientExports.getCapabilities().gameLifecycle,true);assert.equal(clientExports.getDiagnostics().stages.length,3);
+ // The getDiagnostics export hands out a fresh plain JSON copy (tests/client-entry.test.cjs): no BigInt, function,
+ // Map/Set or frozen object reaches mp.exports. The raw diagnostics() object holds frozen parts (runtimeInfo).
+ const diag=clientExports.getDiagnostics(),walk=(v,p)=>{assert.ok(!['bigint','function','symbol','undefined'].includes(typeof v),p+' is '+typeof v);if(v&&typeof v==='object'){const tag=Object.prototype.toString.call(v);assert.ok(tag==='[object Object]'||tag==='[object Array]',p+' is '+tag);assert.ok(!Object.isFrozen(v),p+' is frozen');for(const k of Object.keys(v))walk(v[k],p+'.'+k);}};
+ walk(diag,'diagnostics');assert.equal(diag.error,undefined);assert.equal(diag.runtimeInfo.host,'CyberMP');
+ assert.ok(logs.some(x=>String(x).includes('getDiagnostics: fields that were not plain data before the export copy')));
  assert.ok(serverExports.listPlugins().some(p=>p.id==='demo_server'));
  assert.ok(clientExports.listPlugins().some(p=>p.id==='demo_client'));
  assert.ok(logs.some(x=>x.includes('Ombra-Net RED4ext-MP ready')));
@@ -353,9 +460,10 @@ test('typed payload is checked over the actual mock RPC transport',async()=>{
  assert.equal(calls,1);c.stop();b.stop();rt.stop();
 });
 
-function replicated({authorize=()=>true,initial={online:true,count:1,label:'test'}}={}){
+function replicated({authorize=()=>true,initial={online:true,count:1,label:'test'},clock=null}={}){
  const n=network();let now=0;
- const b=bridge.createServer(n.server,{list:()=>[]},{now:()=>now+=1000}),c=bridge.createClient(n.client);
+ // By default every request lands in a window of its own, so these tests never meet the rate limit.
+ const b=bridge.createServer(n.server,{list:()=>[]},{now:clock||(()=>now+=1000)}),c=bridge.createClient(n.client);
  const game=n.client.game;game.onInit=()=>{};game.onTweak=()=>{};
  let channel,watch,serverSdk,clientSdk;const updates=[];
  const shape={online:'Bool',count:'Uint32',label:'String'};
@@ -389,6 +497,17 @@ test('state read requires current server authorization and revocation clears cac
   await f.watch.Sync();allow=false;await assert.rejects(f.watch.Sync(),/failed/);
   assert.equal(f.watch.Get(),null);assert.equal(f.updates.at(-1).value,null);
   allow=true;await f.watch.Sync();assert.equal(f.updates.at(-1).update.full,true);
+ }finally{f.stop();}
+});
+test('a Sync refused for the rate limit fails at once like any other refusal and clears the cache',async()=>{
+ let t=0;const f=replicated({clock:()=>t});try{
+  await f.watch.Sync();assert.equal(f.watch.Get().count,1);
+  // Four more requests from the same player use up the second. The next Sync is refused before it reaches the channel.
+  for(let i=0;i<4;i++)await f.c.status();
+  const e=await f.watch.Sync().then(()=>null,x=>x);
+  assert.deepEqual([e.message,e.code,e.retryAfterMs],['Server rate limited','rate_limited',1000]);
+  assert.equal(f.watch.Get(),null);assert.equal(f.updates.at(-1).value,null);
+  t+=e.retryAfterMs;assert.equal((await f.watch.Sync()).count,1);assert.equal(f.updates.at(-1).update.full,true);
  }finally{f.stop();}
 });
 test('state wrong schema version denied; client cannot define or patch server state',async()=>{

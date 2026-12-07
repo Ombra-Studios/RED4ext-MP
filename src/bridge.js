@@ -3,9 +3,17 @@ const RED4extMPBridge = (() => {
  const REQUEST="red4extmp:v1:request", RESPONSE="red4extmp:v1:response";
  const CLIENT_REQUEST="red4extmp:v1:client-request", CLIENT_RESPONSE="red4extmp:v1:client-response";
  const VERSION=1, MAX=64;
+ // Client -> server requests: RATE per RATE_WINDOW ms for each player. A valid request over the limit is refused with an
+ // explicit reply (code RATE_LIMITED, retryAfterMs = time left in the player's window) and its handler does not run, so
+ // the caller need not wait for its timeout. At most RATE_REFUSALS such replies per window: a flood past that is dropped
+ // unanswered, which bounds what a client can make the server send.
+ const RATE=5, RATE_WINDOW=1000, RATE_REFUSALS=MAX, RATE_LIMITED="rate_limited";
  const validId=x=>typeof x==="string"&&/^[a-zA-Z0-9:_-]{1,64}$/.test(x);
  const valid=x=>x&&x.version===VERSION&&validId(x.id)&&validId(x.method);
  const reply=(id,ok,data)=>({version:VERSION,id,ok,...(ok?{data}:{error:String(data).slice(0,200)})});
+ const refusal=(id,ms)=>({...reply(id,false,"Rate limited"),code:RATE_LIMITED,retryAfterMs:ms});
+ // What the client hands to the caller for a refusal. A missing or malformed delay becomes the whole window.
+ const rateLimited=ms=>Object.assign(Error("Server rate limited"),{code:RATE_LIMITED,retryAfterMs:Number.isInteger(ms)&&ms>=1&&ms<=RATE_WINDOW?ms:RATE_WINDOW});
  // Limit depth, node count, string/collection lengths and reject executable or non-JSON values.
  function safePayload(value){
    let nodes=0,chars=0;
@@ -41,13 +49,21 @@ const RED4extMPBridge = (() => {
  }
  function createServer(mp,runtime,{now=Date.now,timeout=5000}={}) {
    const rates=new Map(),pending=new Map(),inflight=new Map(),router=makeRouter(true);let seq=0,closed=false;
-   const rate=player=>{
-     const key=player.id,t=now();let r=rates.get(key);
-     if(!r||t-r.start>=1000){r={start:t,count:0};rates.set(key,r);}
-     return ++r.count<=5;
+   // The player's current window. A clock that moved backwards starts a new one instead of holding the old one open.
+   const windowOf=(player,t)=>{
+     let r=rates.get(player.id);
+     if(!r||t-r.start>=RATE_WINDOW||t<r.start){r={start:t,count:0,refused:0};rates.set(player.id,r);}
+     return r;
    };
    mp.events.onClient(REQUEST,(player,req)=>{
-     if(closed||!player||!rate(player)||!valid(req))return;
+     if(closed||!player)return;
+     const t=now(),w=windowOf(player,t);
+     if(++w.count>RATE){
+       // Over the limit nothing runs. An invalid request has no usable id, so only a valid one can be answered.
+       if(valid(req)&&w.refused<RATE_REFUSALS){w.refused++;try{player.emit(RESPONSE,refusal(req.id,Math.max(1,Math.ceil(RATE_WINDOW-(t-w.start)))));}catch(_){}}
+       return;
+     }
+     if(!valid(req))return;
      if(req.method==="status"){player.emit(RESPONSE,reply(req.id,true,{version:VERSION,plugins:runtime.list().map(p=>({id:p.id,version:p.version}))}));return;}
      const key=player.id+":"+req.id;
      if(inflight.size>=MAX||inflight.has(key)){player.emit(RESPONSE,reply(req.id,false,"Bridge busy"));return;}
@@ -94,7 +110,8 @@ const RED4extMPBridge = (() => {
      if(closed||!msg||msg.version!==VERSION||!validId(msg.id))return;
      const p=pending.get(msg.id);if(!p)return;
      pending.delete(msg.id);clearTimeout(p.timer);
-     if(msg.ok===true&&safePayload(msg.data))p.resolve(msg.data);else p.reject(Error("Server request failed"));
+     if(msg.ok===true&&safePayload(msg.data))p.resolve(msg.data);
+     else p.reject(msg.ok===false&&msg.code===RATE_LIMITED?rateLimited(msg.retryAfterMs):Error("Server request failed"));
    });
    function call(method,payload=null){
      if(closed||pending.size>=MAX||!validId(method)||!safePayload(payload))return Promise.reject(Error("Bridge unavailable or invalid request"));
@@ -107,5 +124,5 @@ const RED4extMPBridge = (() => {
    }
    return {call,status:()=>call("status"),register:router.register,stop(){closed=true;for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error("Bridge stopped"));}pending.clear();inflight.clear();router.clear();}};
  }
- return {createServer,createClient,safePayload,REQUEST,RESPONSE,CLIENT_REQUEST,CLIENT_RESPONSE};
+ return {createServer,createClient,safePayload,REQUEST,RESPONSE,CLIENT_REQUEST,CLIENT_RESPONSE,RATE,RATE_WINDOW,RATE_REFUSALS,RATE_LIMITED};
 })();

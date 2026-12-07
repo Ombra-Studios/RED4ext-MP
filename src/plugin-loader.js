@@ -4,11 +4,14 @@
 // Image::IsCyberpunk gate are not ported: server-entry.js/client-entry.js start the systems in a fixed order and the
 // resource manifest (server_script/client_script) already decides which side runs which bundle.
 // Log wording mirrors upstream spdlog messages where an upstream equivalent exists.
-function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, runtimeCheck=null,
+function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, capabilityStage=null, runtimeCheck=null,
   validPluginId, parseVersion, compareSem, mpVersion=null, isStopped=null}) {
   if(!["client","server"].includes(side))throw Error("Invalid loader side");
   if(typeof validPluginId!=="function"||typeof parseVersion!=="function"||typeof compareSem!=="function")throw Error("Loader validators missing");
   if(runtimeCheck!==null&&typeof runtimeCheck!=="function")throw Error("Invalid runtimeCheck");
+  // capabilityStage(name) -> the stage at which the host binds what the capability needs, when that stage was not
+  // dispatched yet; null when the capability is decided now. Without it every missing capability is refused at once.
+  if(capabilityStage!==null&&typeof capabilityStage!=="function")throw Error("Invalid capabilityStage");
   const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
   const PRE=["","alpha","beta","rc"];
   const msg=e=>{let m;try{m=e&&typeof e==="object"&&typeof e.message==="string"?e.message:String(e);}catch(_){m="unknown error";}return m.slice(0,300);};
@@ -143,13 +146,21 @@ function createPluginLoader({side, values, log=console, report=null, config=null
     }
     if(compareSem(sdk,sdkMinimum)<0)bad("Sdk",name+" (version: "+version+") uses RED4ext.SDK v"+sdk+" which is not supported. Recompile the plugin with RED4ext.SDK >= "+sdkMinimum);
     if(raw.side!==undefined&&raw.side!==side)bad("Side","plugin side mismatch: "+raw.side);
-    const missing=required.find(k=>!own(capabilities,k)||capabilities[k]!==true);
-    if(missing!==undefined)bad("Capabilities","required capability unavailable: "+missing);
+    // A capability that is false now is refused, unless the host binds it at a stage that was not dispatched yet
+    // (capabilityStage: TweakDB at onTweak, game classes at onInit). Then the plugin loads with the requirement pending
+    // and deferCapabilityCheck() decides it at that stage.
+    const capabilitiesPending=[];
+    for(const k of required){
+      if(own(capabilities,k)&&capabilities[k]===true)continue;
+      const stage=own(capabilities,k)&&capabilityStage?capabilityStage(k):null;
+      if(typeof stage!=="string"||!stage.length)bad("Capabilities","required capability unavailable: "+k);
+      capabilitiesPending.push(Object.freeze({name:k,stage}));
+    }
     if(raw.minRuntimeVersion!==undefined){
       if(typeof mpVersion!=="string")bad("Runtime","MP runtime version unknown; minRuntimeVersion cannot be checked");
       if(compareSem(mpVersion,raw.minRuntimeVersion,true)<0)bad("Runtime","incompatible MP runtime: requires >= "+raw.minRuntimeVersion);
     }
-    return {info:out,requirements,runtimePending};
+    return {info:out,requirements,runtimePending,capabilitiesPending};
   }
 
   function register(modules){
@@ -200,7 +211,7 @@ function createPluginLoader({side, values, log=console, report=null, config=null
       if(registered.has(res.info.id))return reject(i,res.info.id,"duplicate plugin","Query","incompatible",res.info.name);
       if(assumedApi)warn("'"+res.info.id+"' does not export Supports; assuming RED4EXT_API_VERSION_1 (MP compatibility)");
       const entry={plugin:m,info:res.info,requirements:res.requirements,cleanups:[],state:"registered",sdk:null,index:i,
-        runtimePending:res.runtimePending,apiVersion,assumedApi};
+        runtimePending:res.runtimePending,capabilitiesPending:res.capabilitiesPending,apiVersion,assumedApi};
       registered.set(entry.info.id,entry);accepted.push(entry);
     });
     return {accepted,rejected:out};
@@ -293,6 +304,20 @@ function createPluginLoader({side, values, log=console, report=null, config=null
         if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
         continue;
       }
+      // A pending capability whose stage was dispatched between register() and this load would never be re-checked by
+      // deferCapabilityCheck(): it is decided now instead (capabilityStage answers null once the stage has passed).
+      if(entry.capabilitiesPending.length&&capabilityStage){
+        const decided=entry.capabilitiesPending.filter(c=>capabilityStage(c.name)===null);
+        entry.capabilitiesPending=entry.capabilitiesPending.filter(c=>!decided.includes(c));
+        const lacking=decided.find(c=>!own(capabilities,c.name)||capabilities[c.name]!==true);
+        if(lacking!==undefined){
+          const reason="required capability unavailable: "+lacking.name+" (checked at load, after "+lacking.stage+")";
+          entry.state="skipped";pushIncompatible(entry.info.id,entry.info.name,reason,"Capabilities");warn(entry.info.id+" skipped: "+reason);
+          failed.push(entry);
+          if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
+          continue;
+        }
+      }
       let error=null;
       try{entry.sdk=makeSdk(entry);}catch(e){error=e;}
       if(!error){
@@ -349,26 +374,49 @@ function createPluginLoader({side, values, log=console, report=null, config=null
       if(verdict.compatible===null){pending.push(entry.info.id);continue;}
       entry.runtimePending=false;
       if(verdict.compatible===true)continue;
-      const victims=new Set([entry.info.id]);
-      for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
       const reason=entry.info.name+" (version: "+entry.info.version+") is incompatible with the current patch. The requested runtime of the plugin is "+fileStr(entry.info.runtime)+(verdict.reason?" ("+verdict.reason+")":"");
-      for(const a of active.slice().reverse()){
-        if(!victims.has(a.info.id))continue;
-        const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" (incompatible runtime)";
-        warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,"Runtime");unloaded.push(a.info.id);
-      }
+      unloadLate(entry,reason,"incompatible runtime","Runtime",unloaded);
+    }
+    return {unloaded,pending};
+  }
+  // Late unload of a plugin that turned out incompatible after it was loaded, together with the active plugins that
+  // depend on it (dependents first).
+  function unloadLate(entry,reason,why,phase,unloaded){
+    const victims=new Set([entry.info.id]);
+    for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
+    for(const a of active.slice().reverse()){
+      if(!victims.has(a.info.id))continue;
+      const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" ("+why+")";
+      warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,phase);unloaded.push(a.info.id);
+    }
+  }
+
+  // CyberMP binds mp.game.TweakDB at onTweak and the game classes and globals at onInit, after the plugins were loaded.
+  // A required capability that depends on them was left pending by validate(); it is decided here once its stage was
+  // dispatched. `reached` lists the stages dispatched so far. A plugin whose capability is still false is unloaded late.
+  function deferCapabilityCheck(reached){
+    if(!Array.isArray(reached)||reached.some(s=>typeof s!=="string"))throw Error("Invalid stage list");
+    const unloaded=[],pending=[];
+    for(const entry of active.slice()){
+      if(!entry.capabilitiesPending.length||!active.includes(entry))continue;
+      const due=entry.capabilitiesPending.filter(c=>reached.includes(c.stage));
+      entry.capabilitiesPending=entry.capabilitiesPending.filter(c=>!reached.includes(c.stage));
+      const missing=due.find(c=>!own(capabilities,c.name)||capabilities[c.name]!==true);
+      if(missing===undefined){if(entry.capabilitiesPending.length)pending.push(entry.info.id);continue;}
+      entry.capabilitiesPending=[];
+      unloadLate(entry,"required capability unavailable: "+missing.name+" (checked at "+missing.stage+")","missing capability","Capabilities",unloaded);
     }
     return {unloaded,pending};
   }
 
   const copyInfo=e=>Object.freeze({...e.info});
   const loader={
-    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,
+    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,deferCapabilityCheck,
     getActivePlugins:()=>active.map(copyInfo),
     getIncompatiblePlugins:()=>incompatible.map(r=>({...r})),
     getRejected:()=>rejected.map(r=>({...r})),
     snapshot:()=>({side,enabled,ignored:[...ignored],sdk:{current:sdkCurrent,minimum:sdkMinimum},api:{min:apiMin,max:apiMax},
-      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending})),
+      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending,capabilitiesPending:e.capabilitiesPending.map(c=>c.name)})),
       active:active.map(e=>e.info.id),incompatible:incompatible.map(r=>({...r})),rejected:rejected.map(r=>({...r}))}),
     makeSdkTable:createPluginLoader.makeSdkTable
   };

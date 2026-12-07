@@ -143,3 +143,21 @@ test('plugin API v1 and loader L1–L12 summaries match their tables', () => {
   assert.ok(summary[1][2].startsWith(l['real'] + ' real, ' + l['adaptat'] + ' adaptat, ' + l['blocat'] + ' blocat'), summary[1][2]);
   assert.equal(l['real'] + l['adaptat'] + l['controlat de gazdă'], 12);
 });
+
+// docs/COMPATIBILITY.md records what a real CyberMP client showed for every host-gated item; the same result is kept in
+// the note of the inventory entry. A new host-gated item needs a row (and a measurement) before this passes.
+test('the real-client verification table lists exactly the host-gated items and matches their notes', () => {
+  const compat = read('docs/COMPATIBILITY.md');
+  const gated = items.filter(i => i.classification === 'controlat de gazdă');
+  assert.match(compat, new RegExp('^### Elemente controlate de gazdă: verificare pe un client real \\(' + gated.length + '\\)$', 'm'));
+  const rows = tableAfter(compat, /^### Elemente controlate de gazdă: verificare pe un client real/);
+  assert.deepEqual(rows.map(r => idOf(r[0])), gated.map(i => i.id));
+  const RESULTS = ['confirmat', 'confirmat parțial', 'limită a jocului', 'neconfirmat'];
+  for (const [n, row] of rows.entries()) {
+    assert.ok(RESULTS.includes(row[1]), gated[n].id + ': unknown result ' + row[1]);
+    assert.ok(row[2].length >= 20, gated[n].id + ': the row must say what was measured');
+    assert.ok(gated[n].note.includes('client real (jocul 2.5, 2026-12-07): ' + row[1] + ': '), gated[n].id + ': the inventory note must carry the same result');
+  }
+  const tally = RESULTS.map(k => k + ' ' + rows.filter(r => r[1] === k).length).join(', ');
+  assert.ok(compat.includes('Elemente pe rezultat: ' + tally + '.'), 'summary line under the table: ' + tally);
+});

@@ -5715,11 +5715,14 @@ function createFaultJournal({side, sink, fs = null, path = null, paths = null, n
 // Image::IsCyberpunk gate are not ported: server-entry.js/client-entry.js start the systems in a fixed order and the
 // resource manifest (server_script/client_script) already decides which side runs which bundle.
 // Log wording mirrors upstream spdlog messages where an upstream equivalent exists.
-function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, runtimeCheck=null,
+function createPluginLoader({side, values, log=console, report=null, config=null, capabilities={}, capabilityStage=null, runtimeCheck=null,
   validPluginId, parseVersion, compareSem, mpVersion=null, isStopped=null}) {
   if(!["client","server"].includes(side))throw Error("Invalid loader side");
   if(typeof validPluginId!=="function"||typeof parseVersion!=="function"||typeof compareSem!=="function")throw Error("Loader validators missing");
   if(runtimeCheck!==null&&typeof runtimeCheck!=="function")throw Error("Invalid runtimeCheck");
+  // capabilityStage(name) -> the stage at which the host binds what the capability needs, when that stage was not
+  // dispatched yet; null when the capability is decided now. Without it every missing capability is refused at once.
+  if(capabilityStage!==null&&typeof capabilityStage!=="function")throw Error("Invalid capabilityStage");
   const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
   const PRE=["","alpha","beta","rc"];
   const msg=e=>{let m;try{m=e&&typeof e==="object"&&typeof e.message==="string"?e.message:String(e);}catch(_){m="unknown error";}return m.slice(0,300);};
@@ -5854,13 +5857,21 @@ function createPluginLoader({side, values, log=console, report=null, config=null
     }
     if(compareSem(sdk,sdkMinimum)<0)bad("Sdk",name+" (version: "+version+") uses RED4ext.SDK v"+sdk+" which is not supported. Recompile the plugin with RED4ext.SDK >= "+sdkMinimum);
     if(raw.side!==undefined&&raw.side!==side)bad("Side","plugin side mismatch: "+raw.side);
-    const missing=required.find(k=>!own(capabilities,k)||capabilities[k]!==true);
-    if(missing!==undefined)bad("Capabilities","required capability unavailable: "+missing);
+    // A capability that is false now is refused, unless the host binds it at a stage that was not dispatched yet
+    // (capabilityStage: TweakDB at onTweak, game classes at onInit). Then the plugin loads with the requirement pending
+    // and deferCapabilityCheck() decides it at that stage.
+    const capabilitiesPending=[];
+    for(const k of required){
+      if(own(capabilities,k)&&capabilities[k]===true)continue;
+      const stage=own(capabilities,k)&&capabilityStage?capabilityStage(k):null;
+      if(typeof stage!=="string"||!stage.length)bad("Capabilities","required capability unavailable: "+k);
+      capabilitiesPending.push(Object.freeze({name:k,stage}));
+    }
     if(raw.minRuntimeVersion!==undefined){
       if(typeof mpVersion!=="string")bad("Runtime","MP runtime version unknown; minRuntimeVersion cannot be checked");
       if(compareSem(mpVersion,raw.minRuntimeVersion,true)<0)bad("Runtime","incompatible MP runtime: requires >= "+raw.minRuntimeVersion);
     }
-    return {info:out,requirements,runtimePending};
+    return {info:out,requirements,runtimePending,capabilitiesPending};
   }
 
   function register(modules){
@@ -5911,7 +5922,7 @@ function createPluginLoader({side, values, log=console, report=null, config=null
       if(registered.has(res.info.id))return reject(i,res.info.id,"duplicate plugin","Query","incompatible",res.info.name);
       if(assumedApi)warn("'"+res.info.id+"' does not export Supports; assuming RED4EXT_API_VERSION_1 (MP compatibility)");
       const entry={plugin:m,info:res.info,requirements:res.requirements,cleanups:[],state:"registered",sdk:null,index:i,
-        runtimePending:res.runtimePending,apiVersion,assumedApi};
+        runtimePending:res.runtimePending,capabilitiesPending:res.capabilitiesPending,apiVersion,assumedApi};
       registered.set(entry.info.id,entry);accepted.push(entry);
     });
     return {accepted,rejected:out};
@@ -6004,6 +6015,20 @@ function createPluginLoader({side, values, log=console, report=null, config=null
         if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
         continue;
       }
+      // A pending capability whose stage was dispatched between register() and this load would never be re-checked by
+      // deferCapabilityCheck(): it is decided now instead (capabilityStage answers null once the stage has passed).
+      if(entry.capabilitiesPending.length&&capabilityStage){
+        const decided=entry.capabilitiesPending.filter(c=>capabilityStage(c.name)===null);
+        entry.capabilitiesPending=entry.capabilitiesPending.filter(c=>!decided.includes(c));
+        const lacking=decided.find(c=>!own(capabilities,c.name)||capabilities[c.name]!==true);
+        if(lacking!==undefined){
+          const reason="required capability unavailable: "+lacking.name+" (checked at load, after "+lacking.stage+")";
+          entry.state="skipped";pushIncompatible(entry.info.id,entry.info.name,reason,"Capabilities");warn(entry.info.id+" skipped: "+reason);
+          failed.push(entry);
+          if(typeof onFailed==="function"){try{onFailed(entry,Error(reason));}catch(e){fault(entry,"onFailed",e);}}
+          continue;
+        }
+      }
       let error=null;
       try{entry.sdk=makeSdk(entry);}catch(e){error=e;}
       if(!error){
@@ -6060,26 +6085,49 @@ function createPluginLoader({side, values, log=console, report=null, config=null
       if(verdict.compatible===null){pending.push(entry.info.id);continue;}
       entry.runtimePending=false;
       if(verdict.compatible===true)continue;
-      const victims=new Set([entry.info.id]);
-      for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
       const reason=entry.info.name+" (version: "+entry.info.version+") is incompatible with the current patch. The requested runtime of the plugin is "+fileStr(entry.info.runtime)+(verdict.reason?" ("+verdict.reason+")":"");
-      for(const a of active.slice().reverse()){
-        if(!victims.has(a.info.id))continue;
-        const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" (incompatible runtime)";
-        warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,"Runtime");unloaded.push(a.info.id);
-      }
+      unloadLate(entry,reason,"incompatible runtime","Runtime",unloaded);
+    }
+    return {unloaded,pending};
+  }
+  // Late unload of a plugin that turned out incompatible after it was loaded, together with the active plugins that
+  // depend on it (dependents first).
+  function unloadLate(entry,reason,why,phase,unloaded){
+    const victims=new Set([entry.info.id]);
+    for(let grew=true;grew;){grew=false;for(const a of active)if(!victims.has(a.info.id)&&a.info.dependencies.some(d=>victims.has(d))){victims.add(a.info.id);grew=true;}}
+    for(const a of active.slice().reverse()){
+      if(!victims.has(a.info.id))continue;
+      const r=a===entry?reason:"dependency unloaded: "+entry.info.id+" ("+why+")";
+      warn(a.info.id+": "+r);unloadEntry(a,"incompatible");pushIncompatible(a.info.id,a.info.name,r,phase);unloaded.push(a.info.id);
+    }
+  }
+
+  // CyberMP binds mp.game.TweakDB at onTweak and the game classes and globals at onInit, after the plugins were loaded.
+  // A required capability that depends on them was left pending by validate(); it is decided here once its stage was
+  // dispatched. `reached` lists the stages dispatched so far. A plugin whose capability is still false is unloaded late.
+  function deferCapabilityCheck(reached){
+    if(!Array.isArray(reached)||reached.some(s=>typeof s!=="string"))throw Error("Invalid stage list");
+    const unloaded=[],pending=[];
+    for(const entry of active.slice()){
+      if(!entry.capabilitiesPending.length||!active.includes(entry))continue;
+      const due=entry.capabilitiesPending.filter(c=>reached.includes(c.stage));
+      entry.capabilitiesPending=entry.capabilitiesPending.filter(c=>!reached.includes(c.stage));
+      const missing=due.find(c=>!own(capabilities,c.name)||capabilities[c.name]!==true);
+      if(missing===undefined){if(entry.capabilitiesPending.length)pending.push(entry.info.id);continue;}
+      entry.capabilitiesPending=[];
+      unloadLate(entry,"required capability unavailable: "+missing.name+" (checked at "+missing.stage+")","missing capability","Capabilities",unloaded);
     }
     return {unloaded,pending};
   }
 
   const copyInfo=e=>Object.freeze({...e.info});
   const loader={
-    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,
+    register,order,loadAll,unloadAll,getPlugin,requireHandle,deferRuntimeCheck,deferCapabilityCheck,
     getActivePlugins:()=>active.map(copyInfo),
     getIncompatiblePlugins:()=>incompatible.map(r=>({...r})),
     getRejected:()=>rejected.map(r=>({...r})),
     snapshot:()=>({side,enabled,ignored:[...ignored],sdk:{current:sdkCurrent,minimum:sdkMinimum},api:{min:apiMin,max:apiMax},
-      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending})),
+      plugins:[...registered.values()].map(e=>({id:e.info.id,version:e.info.version,state:e.state,runtimePending:e.runtimePending,capabilitiesPending:e.capabilitiesPending.map(c=>c.name)})),
       active:active.map(e=>e.info.id),incompatible:incompatible.map(r=>({...r})),rejected:rejected.map(r=>({...r}))}),
     makeSdkTable:createPluginLoader.makeSdkTable
   };
@@ -7315,16 +7363,27 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
     RUNTIME, RUNTIME_VERSION_2_50:RUNTIME_2_50, RUNTIME_VERSION_INDEPENDENT:INDEPENDENT, parsePatch
   });
 
-  const capabilities = Object.freeze({
-    gameCalls: client && hostRef(game),
-    scriptGameInstance: client && hostRef(game?.ScriptGameInstance),
-    variants: client && has(game, 'toVariant') && has(game, 'fromVariant'),
-    localVariants: !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
-    nativeFunctionBinding: client && has(game, 'override'),
-    systemUpdate: client && has(mp, 'setTick') && has(mp, 'clearTick'),
-    launchParameters: client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
-    tweakDB: client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
-    gameVersion: client && (probes.length > 0 || (defaultProbe && typeof game?.inkMenuScenario === 'function')) ? 'deferred' : false
+  // Every flag is an accessor that reads the host when it is read. CyberMP binds mp.game.TweakDB at onTweak and the game
+  // classes and globals (ScriptGameInstance, inkMenuScenario, ...) at onInit (DOC.lifecycle: "onInit - Game classes
+  // bound"), also when the resource restarts in a loaded world; only the bridge helpers exist when the script starts.
+  // Measured on a real client (game 2.5): a value computed here once stayed false for scriptGameInstance and tweakDB
+  // although the calls worked after the world loaded. A flag is therefore false before its stage and true afterwards.
+  const liveFlags = defs => {
+    const flags = {};
+    for (const [name, get] of Object.entries(defs)) Object.defineProperty(flags, name, {enumerable:true, get});
+    return Object.freeze(flags);
+  };
+  const capabilities = liveFlags({
+    gameCalls: () => client && hostRef(game),
+    scriptGameInstance: () => client && hostRef(game?.ScriptGameInstance),
+    variants: () => client && has(game, 'toVariant') && has(game, 'fromVariant'),
+    localVariants: () => !!rtti && (has(rtti, 'GetType') || has(rtti, 'Validate')),
+    nativeFunctionBinding: () => client && has(game, 'override'),
+    systemUpdate: () => client && has(mp, 'setTick') && has(mp, 'clearTick'),
+    launchParameters: () => client && (has(mp, 'getLauncherSettings') || has(mp, 'getLauncherSettingsJSON')),
+    tweakDB: () => client && ['getFlat','getRecord','getRecords','query','setFlat','setFlats','setFlatNoUpdate','updateRecord','createRecord'].every(n => has(game?.TweakDB, n)),
+    // 'deferred' once a probe can run: an embedder chain, or the default probe when the inkMenuScenario class is bound.
+    gameVersion: () => client && (probes.length > 0 || (defaultProbe && typeof game?.inkMenuScenario === 'function')) ? 'deferred' : false
   });
 
   // Cleanup tracking: a manual unregister also removes its entry from entry.cleanups.
@@ -7759,7 +7818,10 @@ function createGameNatives({side, mp, report, requireStage, hashing=null, values
         if (r.length) return true;
         throw Error('TweakDB.HasQuery unknown: query returned no ids (empty or missing query)');
       },
-      CreateRecord(id, typeOrValue) { if (typeof typeOrValue !== 'string' || !typeOrValue.length) throw Error('Expected record type or source path'); return tweakCall('createRecord', [id, typeOrValue]); },
+      // createRecord(key, typeName): the CyberMP Lua reference documents TweakDB:CreateRecord(recordId, typeName) and a separate
+      // CloneRecord; the JS interface only has createRecord. On a real client (game 2.5) the full engine type name
+      // ("gamedataConsumableItem_Record") is accepted, the short name and the path of an existing record return false.
+      CreateRecord(id, typeName) { if (typeof typeName !== 'string' || !typeName.length) throw Error('Expected record type name'); return tweakCall('createRecord', [id, typeName]); },
       UpdateRecord: id => tweakCall('updateRecord', [id]),
       SetFlat: (id, value) => tweakCall('setFlat', [id, value]),
       SetFlats(id, list) { if (!Array.isArray(list)) throw Error('Expected array for setFlats'); return tweakCall('setFlats', [id, list]); },
@@ -8183,26 +8245,37 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
   const VKEYS = {v:['x','y'], m:['left','top','right','bottom'], c:['Red','Green','Blue','Alpha']};
   const getterOf = k => (k === 'Visible' || k === 'Interactive' ? 'Is' : 'Get') + k;
 
-  const S0 = client ? sgi() : null;
-  const ticks = client && has(mp, 'setTick') && has(mp, 'clearTick');
+  // Every flag is an accessor that reads the host when it is read. CyberMP binds the game classes and globals
+  // (ScriptGameInstance, inkMenuScenario, Vector4, IsEP1, ...) at onInit (https://docs.cyber.mp/guides/client/lifecycle/:
+  // "onInit - Game classes bound"), also when the resource restarts in a loaded world; when the script starts only the
+  // bridge helpers and mp.setTick exist. Measured on a real client (game 2.5): values computed here once stayed false for
+  // trace, engineGlobals, gameSystems, pauseEvents and savingLock although the calls worked after the world loaded.
+  const ticks = () => client && has(mp, 'setTick') && has(mp, 'clearTick');
   // Constructor present; the handler and its methods are checked on each use (natives only after the world loads).
-  const scenarioCtor = client && typeof game?.inkMenuScenario === 'function';
-  const capabilities = Object.freeze({
-    trace: client && has(S0, 'GetSpatialQueriesSystem') && typeof game?.Vector4 === 'function',
-    engineGlobals: client && ['IsEP1','IsFinal','GetGameInstanceFromEngine'].every(n => has(game, n)),
-    engineTime: client && ['GetEngineTime','GetSimTime','GetFrameNumber'].every(n => has(S0, n)),
-    displayResolution: client && has(game, 'getDisplayResolution'),
-    terminate: scenarioCtor && allowTerminate,
-    mainMenu: scenarioCtor,
-    gameSystems: client && hostRef(S0),
-    scriptableSystems: client && has(S0, 'GetScriptableSystemsContainer'),
-    pauseEvents: ticks && scenarioCtor,
-    streamingWorldLoaded: ticks,
-    savingLock: client && has(S0, 'IsSavingLocked'),
-    entities: client && hostRef(game),
-    widgets: client && hostRef(game),
-    serialization: client && hostRef(game)
+  const scenarioCtor = () => client && typeof game?.inkMenuScenario === 'function';
+  const liveFlags = defs => {
+    const flags = {};
+    for (const [name, get] of Object.entries(defs)) Object.defineProperty(flags, name, {enumerable:true, get});
+    return Object.freeze(flags);
+  };
+  const capabilities = liveFlags({
+    trace: () => client && has(sgi(), 'GetSpatialQueriesSystem') && typeof game?.Vector4 === 'function',
+    engineGlobals: () => client && ['IsEP1','IsFinal','GetGameInstanceFromEngine'].every(n => has(game, n)),
+    engineTime: () => client && ['GetEngineTime','GetSimTime','GetFrameNumber'].every(n => has(sgi(), n)),
+    displayResolution: () => client && has(game, 'getDisplayResolution'),
+    terminate: () => scenarioCtor() && allowTerminate,
+    mainMenu: () => scenarioCtor(),
+    gameSystems: () => client && hostRef(sgi()),
+    scriptableSystems: () => client && has(sgi(), 'GetScriptableSystemsContainer'),
+    pauseEvents: () => ticks() && scenarioCtor(),
+    streamingWorldLoaded: () => ticks(),
+    savingLock: () => client && has(sgi(), 'IsSavingLocked'),
+    entities: () => client && hostRef(game),
+    widgets: () => client && hostRef(game),
+    serialization: () => client && hostRef(game)
   });
+  // True once the stage that binds the game classes was dispatched: only then does a missing class mean "not there".
+  const classesBound = () => { try { requireStage(['onInit', 'onGameLoaded']); return true; } catch (_) { return false; } };
 
   let stopped = false;
   let terminating = false; // latched after a successful ExitGame request, never reset
@@ -8232,7 +8305,8 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
   const WATCH_LIMIT = 512, WATCH_LIMIT_PER_PLUGIN = 64;
   const watchers = new Set(), perPlugin = new WeakMap();
   let tickId = null, frame = 0;
-  const pause = {status:capabilities.pauseEvents ? 'idle' : 'unavailable', paused:null}, stream = {status:'idle', state:null};
+  // pause.status is idle | active | failed here; diagnostics() reports 'unavailable' while idle without the host members.
+  const pause = {status:'idle', paused:null}, stream = {status:'idle', state:null};
   const kindCount = kind => { let n = 0; for (const w of watchers) if (w.kind === kind) n++; return n; };
   function emit(kind, hook, onlyInitial) {
     for (const w of [...watchers]) {
@@ -8303,7 +8377,10 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
     if (!isPause && hook !== 'OnStreamingWorldLoaded') throw Error('Unknown IGameSystem hook: ' + hook);
     const kind = isPause ? 'pause' : 'stream', state = isPause ? pause : stream;
     if (!capabilities.streamingWorldLoaded) throw Error('CyberMP API unavailable: setTick');
-    if (isPause && !capabilities.pauseEvents) throw Error('CyberMP API unavailable: inkMenuScenario');
+    // The inkMenuScenario class is bound at onInit. Before that stage its absence says nothing, so a pause watcher
+    // registered early (in Main, as upstream systems register their hooks) is accepted and the first poll after the world
+    // loads decides: a constructor still missing then fails the pause state and is reported to every observer.
+    if (isPause && classesBound() && !capabilities.pauseEvents) throw Error('CyberMP API unavailable: inkMenuScenario');
     if (state.status === 'failed') throw Error('SaveHooks.' + hook + ' unavailable: host polling failed');
     const mine = perPlugin.get(entry) || 0;
     if (watchers.size >= WATCH_LIMIT) throw Error('SaveHooks registration limit');
@@ -8648,7 +8725,7 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
   return Object.freeze({
     forPlugin, capabilities, stop, constants:Object.freeze(constants),
     diagnostics: () => ({capabilities:{...capabilities}, engineState:engineState(), terminating, watchers:watchers.size, ticking:tickId !== null,
-      pause:{...pause}, stream:{...stream}})
+      pause:{...pause, status:pause.status === 'idle' && !capabilities.pauseEvents ? 'unavailable' : pause.status}, stream:{...stream}})
   });
 }
 
@@ -8656,7 +8733,7 @@ function createGameFacades({side, mp, report, requireStage, allowTerminate=false
 const RED4extMP = (() => {
   const EMainReason = Object.freeze({Load:0, Unload:1});
   const API_VERSION = 1;
-  const VERSION = "0.3.0";
+  const VERSION = "0.3.1";
   const EGameStateType = Object.freeze({BaseInitialization:0,Initialization:1,Running:2,Shutdown:3});
   const stateNames = Object.keys(EGameStateType);
   // Value-only version helpers; no dependency on executable metadata or process memory.
@@ -9064,29 +9141,49 @@ const RED4extMP = (() => {
     const clientTicks = client && has(mp,"setTick") && has(mp,"clearTick");
     const serverStates = !client && typeof createGameStateSystem === "function"
       ? createGameStateSystem({side:"server", report, deliver:fn=>deliverLifecycle(fn), values:EGameStateType}) : null;
-    const capabilities=Object.freeze({binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
-      namedHooks:client&&["observeBefore","observeAfter","override"].every(n=>has(game,n)),
-      nativeTypes:client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n)),
-      gameLifecycle:client&&stages.every(n=>has(game,n)),runningTicks:clientTicks,
-      tweakDB:client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n)),
+    // Flags derived from the host are accessors (live(...)): they read the host each time they are read. CyberMP binds
+    // mp.game.TweakDB at onTweak and the game classes and globals at onInit (https://docs.cyber.mp/guides/client/lifecycle/),
+    // after this object is created, also when the resource restarts in a loaded world. Measured on a real client (game
+    // 2.5): values computed here once stayed false for scriptGameInstance, tweakDB, pauseEvents, engineFacade,
+    // gameSystemFacade, savingLock and physicsTrace although the calls worked after the world loaded. A flag is false
+    // before its stage and true afterwards; CAPABILITY_STAGE below tells the loader which stage decides a requirement.
+    const live=get=>({live:get});
+    const ticksNow=()=>client&&has(mp,"setTick")&&has(mp,"clearTick");
+    const capabilitySpec={binaryAbi:false,addressHooks:false,engineTypeRegistration:false,compiledAssets:true,
+      namedHooks:live(()=>client&&["observeBefore","observeAfter","override"].every(n=>has(game,n))),
+      nativeTypes:live(()=>client&&["getSingleton","toVariant","fromVariant"].every(n=>has(game,n))),
+      gameLifecycle:live(()=>client&&stages.every(n=>has(game,n))),runningTicks:live(ticksNow),
+      tweakDB:live(()=>client&&["getFlat","getRecord","getRecords","query","setFlat","setFlats","setFlatNoUpdate","updateRecord","createRecord"].every(n=>has(game?.TweakDB,n))),
       rpc:!!bridge,services:true,localRTTI:true,typedValues:true,typedEvents:true,stateReplication:!!bridge,persistentState:!client&&!!bridge&&has(channelStore,"read")&&has(channelStore,"write"),entityComponents:!!ecs,
-      entityBridge:client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at")),
-      gameCalls:nat.gameCalls===true,scriptGameInstance:nat.scriptGameInstance===true,variants:nat.variants===true,
-      nativeFunctionBinding:nat.nativeFunctionBinding===true,systemUpdate:nat.systemUpdate===true,launchParameters:nat.launchParameters===true,
+      entityBridge:live(()=>client?["Player","Vehicle","Ped","Object"].every(k=>has(mp.network,"get"+k+"GameId")&&has(mp.network,"get"+k+"Id")):["players","vehicles","peds","objects"].every(k=>has(mp[k],"exists")&&has(mp[k],"at"))),
+      gameCalls:live(()=>nat.gameCalls===true),scriptGameInstance:live(()=>nat.scriptGameInstance===true),variants:live(()=>nat.variants===true),
+      nativeFunctionBinding:live(()=>nat.nativeFunctionBinding===true),systemUpdate:live(()=>nat.systemUpdate===true),launchParameters:live(()=>nat.launchParameters===true),
       // The game version is known only after onGameLoaded; see diagnostics().gameVersion.
       gameVersion:false,
       hashing:!!hashing,bigint:hashing?.capabilities?.bigint===true,sdkValues:true,containers:!!containers,
       weakRefs:containers?.capabilities?.weakRefs===true,nativeEnums:!!nativeEnums,rttiSystem:!!rttiRegistry,
-      jobs:!!containers&&(clientTicks||serverTimers),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
+      jobs:live(()=>!!containers&&(ticksNow()||serverTimers)),serverTicks:serverTimers,serverGameStates:!!serverStates&&serverTimers,
       fileLogs:!client&&sinks?.counts?.().fileOutput===true,fileStreams:!client&&!!containers&&!!streams,
       // v0.3.0 modules (false when the module is not bundled or the host function is missing).
       nativeClasses:!!nativeClasses,engineLayouts:!!layouts,localizedText:layouts?.capabilities?.localizedText===true,
       scriptReport:!!scriptModel,archiveIndex:depot?.capabilities?.indexFile===true,
-      classCatalog:classCatalogReady&&cls.classCatalog===true,staticCalls:classCatalogReady&&cls.staticCalls===true,
-      constructors:classCatalogReady&&cls.constructors===true,scriptStack:!!classes&&nat.gameCalls===true,
-      physicsTrace:fac.trace===true,engineFacade:fac.engineGlobals===true,engineTerminate:fac.terminate===true,
-      gameSystemFacade:fac.gameSystems===true,pauseEvents:fac.pauseEvents===true,streamingWorldLoaded:fac.streamingWorldLoaded===true,
-      savingLock:fac.savingLock===true,entityFacade:fac.entities===true,inkWidgets:fac.widgets===true});
+      classCatalog:live(()=>classCatalogReady&&cls.classCatalog===true),staticCalls:live(()=>classCatalogReady&&cls.staticCalls===true),
+      constructors:live(()=>classCatalogReady&&cls.constructors===true),scriptStack:live(()=>!!classes&&nat.gameCalls===true),
+      physicsTrace:live(()=>fac.trace===true),engineFacade:live(()=>fac.engineGlobals===true),engineTerminate:live(()=>fac.terminate===true),
+      gameSystemFacade:live(()=>fac.gameSystems===true),pauseEvents:live(()=>fac.pauseEvents===true),streamingWorldLoaded:live(()=>fac.streamingWorldLoaded===true),
+      savingLock:live(()=>fac.savingLock===true),entityFacade:live(()=>fac.entities===true),inkWidgets:live(()=>fac.widgets===true)};
+    const capabilities={};
+    for(const [name,value] of Object.entries(capabilitySpec)){
+      if(value!==null&&typeof value==="object"&&typeof value.live==="function")Object.defineProperty(capabilities,name,{enumerable:true,get:value.live});
+      else capabilities[name]=value;
+    }
+    Object.freeze(capabilities);
+    // The stage that binds what a capability needs: TweakDB at onTweak, game classes and globals at onInit. Until that
+    // stage was dispatched a false flag is undecided, so a plugin requiring it is loaded and checked again at the stage
+    // (plugin-loader.js deferCapabilityCheck). null: decided now (server, not stage-bound, or the stage already passed).
+    const CAPABILITY_STAGE={tweakDB:"onTweak",scriptGameInstance:"onInit",physicsTrace:"onInit",engineFacade:"onInit",
+      engineTerminate:"onInit",gameSystemFacade:"onInit",pauseEvents:"onInit",savingLock:"onInit"};
+    const capabilityStage=name=>client&&own(CAPABILITY_STAGE,name)&&!stagesSeen.has(CAPABILITY_STAGE[name])?CAPABILITY_STAGE[name]:null;
     const valueRegistry=makeValueRegistry();
     const pluginState=makePluginState({side,bridge,report,channelStore});
     const namedHooks = client ? createNamedHookRegistry(game, report) : null;
@@ -9098,7 +9195,7 @@ const RED4extMP = (() => {
     const loaderLog = sinks
       ? Object.fromEntries(["debug","info","warn","error","log"].map(l=>[l,m=>sinks.loader.log(l==="log"?"info":l,strip(m))]))
       : isolatePlugins ? log : Object.freeze({debug(){},info(){},warn(){},error(){},log(){}});
-    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities,
+    const loader = createPluginLoader({side, values, log:loaderLog, report, config:loaderConfig, capabilities, capabilityStage,
       runtimeCheck: client && natives ? rt => natives.gameVersion.evaluate(rt) : null,
       validPluginId, parseVersion, compareSem, mpVersion:VERSION, isStopped:()=>stopped});
     const registration = loader.register(Array.from(plugins));
@@ -9520,6 +9617,14 @@ const RED4extMP = (() => {
       try { loader.deferRuntimeCheck(rt => natives.gameVersion.evaluate(rt)); }
       catch (error) { log.error("[RED4ext-MP] runtime check failed: " + String(error).slice(0, 300)); }
     }
+    // A plugin that requires a capability the host binds at a stage (CAPABILITY_STAGE) was loaded with the requirement
+    // pending. It is decided here, once the stage was dispatched and before the stage callbacks run: a plugin whose
+    // capability is still missing is unloaded and listed as incompatible, like a late runtime mismatch.
+    function checkStageCapabilities(index) {
+      if (!client) return;
+      try { loader.deferCapabilityCheck(stages.slice(0, index + 1)); }
+      catch (error) { log.error("[RED4ext-MP] capability check failed: " + String(error).slice(0, 300)); }
+    }
     function sessionEvent(name) { if (journal) { try { journal.sessionEvent(name); } catch (_) {} } }
     function dispatch(name) {
       const index = stages.indexOf(name);
@@ -9532,6 +9637,7 @@ const RED4extMP = (() => {
         lastStage = index;
         stagesSeen.add(name);
         sessionEvent(name);
+        checkStageCapabilities(index);
         if (name === 'onGameLoaded') checkGameRuntime();
         const list = callbacks.get(name) || [];
         callbacks.delete(name);
@@ -9613,9 +9719,17 @@ const RED4extMPBridge = (() => {
  const REQUEST="red4extmp:v1:request", RESPONSE="red4extmp:v1:response";
  const CLIENT_REQUEST="red4extmp:v1:client-request", CLIENT_RESPONSE="red4extmp:v1:client-response";
  const VERSION=1, MAX=64;
+ // Client -> server requests: RATE per RATE_WINDOW ms for each player. A valid request over the limit is refused with an
+ // explicit reply (code RATE_LIMITED, retryAfterMs = time left in the player's window) and its handler does not run, so
+ // the caller need not wait for its timeout. At most RATE_REFUSALS such replies per window: a flood past that is dropped
+ // unanswered, which bounds what a client can make the server send.
+ const RATE=5, RATE_WINDOW=1000, RATE_REFUSALS=MAX, RATE_LIMITED="rate_limited";
  const validId=x=>typeof x==="string"&&/^[a-zA-Z0-9:_-]{1,64}$/.test(x);
  const valid=x=>x&&x.version===VERSION&&validId(x.id)&&validId(x.method);
  const reply=(id,ok,data)=>({version:VERSION,id,ok,...(ok?{data}:{error:String(data).slice(0,200)})});
+ const refusal=(id,ms)=>({...reply(id,false,"Rate limited"),code:RATE_LIMITED,retryAfterMs:ms});
+ // What the client hands to the caller for a refusal. A missing or malformed delay becomes the whole window.
+ const rateLimited=ms=>Object.assign(Error("Server rate limited"),{code:RATE_LIMITED,retryAfterMs:Number.isInteger(ms)&&ms>=1&&ms<=RATE_WINDOW?ms:RATE_WINDOW});
  // Limit depth, node count, string/collection lengths and reject executable or non-JSON values.
  function safePayload(value){
    let nodes=0,chars=0;
@@ -9651,13 +9765,21 @@ const RED4extMPBridge = (() => {
  }
  function createServer(mp,runtime,{now=Date.now,timeout=5000}={}) {
    const rates=new Map(),pending=new Map(),inflight=new Map(),router=makeRouter(true);let seq=0,closed=false;
-   const rate=player=>{
-     const key=player.id,t=now();let r=rates.get(key);
-     if(!r||t-r.start>=1000){r={start:t,count:0};rates.set(key,r);}
-     return ++r.count<=5;
+   // The player's current window. A clock that moved backwards starts a new one instead of holding the old one open.
+   const windowOf=(player,t)=>{
+     let r=rates.get(player.id);
+     if(!r||t-r.start>=RATE_WINDOW||t<r.start){r={start:t,count:0,refused:0};rates.set(player.id,r);}
+     return r;
    };
    mp.events.onClient(REQUEST,(player,req)=>{
-     if(closed||!player||!rate(player)||!valid(req))return;
+     if(closed||!player)return;
+     const t=now(),w=windowOf(player,t);
+     if(++w.count>RATE){
+       // Over the limit nothing runs. An invalid request has no usable id, so only a valid one can be answered.
+       if(valid(req)&&w.refused<RATE_REFUSALS){w.refused++;try{player.emit(RESPONSE,refusal(req.id,Math.max(1,Math.ceil(RATE_WINDOW-(t-w.start)))));}catch(_){}}
+       return;
+     }
+     if(!valid(req))return;
      if(req.method==="status"){player.emit(RESPONSE,reply(req.id,true,{version:VERSION,plugins:runtime.list().map(p=>({id:p.id,version:p.version}))}));return;}
      const key=player.id+":"+req.id;
      if(inflight.size>=MAX||inflight.has(key)){player.emit(RESPONSE,reply(req.id,false,"Bridge busy"));return;}
@@ -9704,7 +9826,8 @@ const RED4extMPBridge = (() => {
      if(closed||!msg||msg.version!==VERSION||!validId(msg.id))return;
      const p=pending.get(msg.id);if(!p)return;
      pending.delete(msg.id);clearTimeout(p.timer);
-     if(msg.ok===true&&safePayload(msg.data))p.resolve(msg.data);else p.reject(Error("Server request failed"));
+     if(msg.ok===true&&safePayload(msg.data))p.resolve(msg.data);
+     else p.reject(msg.ok===false&&msg.code===RATE_LIMITED?rateLimited(msg.retryAfterMs):Error("Server request failed"));
    });
    function call(method,payload=null){
      if(closed||pending.size>=MAX||!validId(method)||!safePayload(payload))return Promise.reject(Error("Bridge unavailable or invalid request"));
@@ -9717,12 +9840,12 @@ const RED4extMPBridge = (() => {
    }
    return {call,status:()=>call("status"),register:router.register,stop(){closed=true;for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error("Bridge stopped"));}pending.clear();inflight.clear();router.clear();}};
  }
- return {createServer,createClient,safePayload,REQUEST,RESPONSE,CLIENT_REQUEST,CLIENT_RESPONSE};
+ return {createServer,createClient,safePayload,REQUEST,RESPONSE,CLIENT_REQUEST,CLIENT_RESPONSE,RATE,RATE_WINDOW,RATE_REFUSALS,RATE_LIMITED};
 })();
 
 // Register ported server plugins here. No automatic DLL loading.
 const plugins = [{
-  Query:()=>({id:"mp_core",name:"RED4ext-MP Core",author:"Ombra-Net",version:"0.3.0",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
+  Query:()=>({id:"mp_core",name:"RED4ext-MP Core",author:"Ombra-Net",version:"0.3.1",sdk:"1.0.0",runtime:"independent",dependencies:[]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     sdk.logger.Info(handle,reason===0?"Loaded server compatibility core":"Unloaded server compatibility core");
@@ -9732,7 +9855,7 @@ const plugins = [{
 
 plugins.push(Object.assign((// Build-time module expression; never downloaded or executed from the network.
 ({
-  Query:()=>({id:"demo_server",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.3.0",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_core",minVersion:"0.3.0",maxVersionExclusive:"0.4.0"}],minRuntimeVersion:"0.3.0",side:"server",requiresCapabilities:["services","rpc"]}),
+  Query:()=>({id:"demo_server",name:"Ombra compatibility sample",author:"Ombra-Net",version:"0.3.1",sdk:"1.0.0",runtime:"independent",dependencies:[{id:"mp_core",minVersion:"0.3.0",maxVersionExclusive:"0.4.0"}],minRuntimeVersion:"0.3.0",side:"server",requiresCapabilities:["services","rpc"]}),
   Supports:()=>1,
   Main(handle,reason,sdk){
     if(reason===0){

@@ -8,6 +8,10 @@ export interface GameStateCallbacks<UpdateResult = boolean | void> {
   OnExit?(): void;
 }
 export type Capability = keyof Capabilities;
+/** Frozen object. Keys derived from the host are accessors that read it on every access: CyberMP binds mp.game.TweakDB at
+ * onTweak and the game classes and globals at onInit, so tweakDB, scriptGameInstance, physicsTrace, engineFacade,
+ * engineTerminate, gameSystemFacade, pauseEvents and savingLock are false in Main(Load) and true after their stage. A
+ * plugin that lists one of them in requiresCapabilities is loaded and checked at that stage (unloaded if still false). */
 export interface Capabilities {binaryAbi:false;addressHooks:false;engineTypeRegistration:false;compiledAssets:true;namedHooks:boolean;nativeTypes:boolean;gameLifecycle:boolean;runningTicks:boolean;tweakDB:boolean;rpc:boolean;services:true;localRTTI:true;typedValues:true;entityBridge:boolean;typedEvents:true;stateReplication:boolean;persistentState:boolean;entityComponents:boolean;
  /** v0.2.0: game natives (client), see Natives.GameNativesCapabilities. */
  gameCalls:boolean;scriptGameInstance:boolean;variants:boolean;nativeFunctionBinding:boolean;systemUpdate:boolean;launchParameters:boolean;
@@ -101,6 +105,10 @@ export interface ComponentRegistry {
   Query(ids:readonly string[]): ECSHandle[];
   ForEach(ids:readonly string[],callback:(handle:ECSHandle,...values:unknown[])=>void): number;
 }
+/** How sdk.rpc.call rejects on the client when the player is over the server's limit of 5 requests per second (the
+ * budget is shared by every plugin of that player). The request was not run. retryAfterMs, 1 to 1000, is what was left
+ * of the player's one-second window when the server refused; after that long the budget is whole again. */
+export interface RpcRateLimitedError extends Error {message:"Server rate limited";code:"rate_limited";retryAfterMs:number}
 export interface Sdk {
   readonly ecs: Readonly<ComponentRegistry>|null;
   apiVersion:1; version:string; side:"client"|"server";
@@ -120,6 +128,10 @@ export interface Sdk {
   logger:Record<string,(handle:string,message:unknown,...args:unknown[])=>void>;
   config:Readonly<Record<string,unknown>>;
   services:{register(name:string,callback:(...args:any[])=>unknown):string;call(pluginId:string,name:string,...args:unknown[]):unknown};
+  /** call() from a client is limited by the server to 5 requests per second per player. A request over the limit is
+   * refused at once: call() rejects with an RpcRateLimitedError instead of waiting 5 s for "Server timeout". Only a
+   * client that keeps sending past 64 refusals in the same second is left without an answer. Any other refusal
+   * rejects with "Server request failed" and no code. Calls from the server to a client are not limited. */
   rpc:{register(name:string,options:{validate:(payload:any,ctx:any)=>boolean;authorize?:(ctx:any,payload:any)=>boolean|Promise<boolean>;handler:(payload:any,ctx:any)=>unknown|Promise<unknown>}):()=>boolean|void;call(method:string,payload:unknown,player?:{id:number;emit:(...args:any[])=>unknown}):Promise<unknown>};
   capabilities:Readonly<Capabilities>; versions:Readonly<Versions>; rtti:Readonly<LocalRTTI>; entities:Readonly<EntityBridge>; events:Readonly<TypedEvents>; state:Readonly<StateAPI>;
   gameStates: {
@@ -794,12 +806,13 @@ export declare namespace Rtti {
 // ---- src/game-natives.js (sdk.natives) ----
 export declare namespace Natives {
   // Typed game-function call layer (src/game-natives.js). Client only; the server facade throws "Game natives are client-only".
+  /** Frozen object whose keys are accessors: each one reads the host when it is read (see Capabilities). */
   export interface GameNativesCapabilities {
     gameCalls:boolean; scriptGameInstance:boolean; variants:boolean; localVariants:boolean;
     nativeFunctionBinding:boolean; systemUpdate:boolean; launchParameters:boolean; tweakDB:boolean;
-    /** Fixed value: "deferred" on the client when the default probe can run (mp.game.inkMenuScenario exists) or embedder
-     * probes were given (createRuntime gameVersionProbes), false otherwise. Only diagnostics().capabilities.gameVersion turns
-     * true after a successful resolve(). */
+    /** "deferred" on the client when a probe can run: embedder probes were given (createRuntime gameVersionProbes) or, for
+     * the default probe, the mp.game.inkMenuScenario class is bound (from onInit on); false otherwise. Only
+     * diagnostics().capabilities.gameVersion turns true after a successful resolve(). */
     gameVersion:"deferred"|false;
   }
   export interface GameFileVer {major:number;minor:number;build:number;revision:number}
@@ -852,7 +865,9 @@ export declare namespace Natives {
     GetFlatValue<T = any>(id:string):T; GetValue<T = any>(id:string):T; TryGetValue<T = any>(id:string):TryResult<T>;
     GetRecord<T = any>(id:string):T; TryGetRecord<T = any>(id:string):TryResult<T>; GetRecordsByType<T = any>(typeName:string):T[];
     Query(id:string):string[]; TryQuery(id:string):TryResult<string[]>;
-    CreateRecord(id:string,typeOrSource:string):boolean; UpdateRecord(id:string):boolean;
+    /** typeName is the full engine record type, e.g. "gamedataConsumableItem_Record". On a real client the short name
+     * ("ConsumableItem") and the path of an existing record return false; cloning is not part of the documented JS API. */
+    CreateRecord(id:string,typeName:string):boolean; UpdateRecord(id:string):boolean;
     SetFlat(id:string,value:any):boolean; SetFlats(id:string,values:any[]):boolean; SetFlatNoUpdate(id:string,value:any):boolean;
     RecordBaseHash(typeName:string):number;
     /** v0.3.0, over the documented query(): true when it returns at least one id; an empty or non-array result throws
@@ -981,6 +996,8 @@ export declare namespace Loader {
     /** true when the module had no Supports export and API 1 was assumed. */
     assumedApi: boolean;
     runtimePending: boolean;
+    /** Required capabilities the host binds at a later stage; decided by deferCapabilityCheck(). */
+    capabilitiesPending: readonly { name: string; stage: string }[];
   }
 
   export type RuntimeVerdict = boolean | null | { compatible: boolean | null; reason?: string };
@@ -998,6 +1015,9 @@ export declare namespace Loader {
     report?: (entry: { info: { id: string } }, phase: string, error: unknown) => void;
     config?: { plugins?: { enabled?: boolean; ignored?: string[] } } | null;
     capabilities?: Record<string, boolean>;
+    /** Stage at which the host binds what a capability needs, while that stage was not dispatched yet; null when the
+     * capability is decided now. Without it every missing required capability is refused at registration. */
+    capabilityStage?: ((name: string) => string | null) | null;
     runtimeCheck?: ((runtime: FileVer) => RuntimeVerdict) | null;
     validPluginId: (id: unknown) => boolean;
     parseVersion: (v: string) => SemVerObject;
@@ -1030,6 +1050,8 @@ export declare namespace Loader {
     getIncompatiblePlugins(): IncompatibleRecord[];
     getRejected(): RejectedRecord[];
     deferRuntimeCheck(evaluate: (runtime: FileVer) => RuntimeVerdict): { unloaded: string[]; pending: string[] };
+    /** Decides the pending capability requirements whose stage is in `reached`; plugins still missing one are unloaded. */
+    deferCapabilityCheck(reached: string[]): { unloaded: string[]; pending: string[] };
     snapshot(): object;
     makeSdkTable(parts: SdkTableParts): Readonly<Record<string, any>>;
   }
@@ -1314,6 +1336,8 @@ export declare function createNativesClasses(options:{
 // Every facade fails closed: a missing host function throws "CyberMP API unavailable: <name>" (with docUrl), a malformed
 // host value throws "Unexpected host result: <name>". All game calls require the onGameLoaded stage.
 export declare namespace Facades {
+  /** Frozen object whose keys are accessors: each one reads the host when it is read (see Capabilities). The game classes
+   * are bound at onInit, so every key that needs them is false before that stage. */
   export interface GameFacadesCapabilities {
     trace:boolean; engineGlobals:boolean; engineTime:boolean; displayResolution:boolean;
     /** Constructor checks only (the handler is read after onGameLoaded): terminate = allowTerminate and mp.game.inkMenuScenario;

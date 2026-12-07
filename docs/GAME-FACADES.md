@@ -33,7 +33,7 @@ Fațadele obțin handler-ul cu `new mp.game.inkMenuScenario().GetSystemRequestsH
 - `inkMenuScenario.GetSystemRequestsHandler()` este un membru nativ vanilla: apare în `@cybermp/client-types@2.7.1` (`class inkMenuScenario extends IScriptable`), iar Codeware doar îl apelează, în corpul staticei sale (`scripts/UI/inkSystemRequestsHandler.reds`: `return new inkMenuScenario().GetSystemRequestsHandler();`). Nici Codeware, nici TweakXL, nici ArchiveXL nu îl declară.
 - `ExitGame()`, `IsGamePaused()` și `GetGameVersion()` sunt metode vanilla ale `inkISystemRequestsHandler`: `scripts/Base/Addons/inkISystemRequestsHandler.reds` din Codeware adaugă handler-ului doar câmpuri (`@addField`), nicio metodă. `StartMainMenu()` este extensia documentată de CyberMP (https://docs.cyber.mp/reference/client/api/natives/extended__inkisystemrequestshandler/).
 - Durata de viață a unui scenariu creat din JS nu este documentată, deci nimic nu se păstrează: fiecare folosire construiește un scenariu nou și citește din nou handler-ul. Un constructor lipsă aruncă `CyberMP API unavailable: inkMenuScenario`, un handler `null` sau care nu e obiect aruncă `Unexpected host result: GetSystemRequestsHandler`, iar o metodă lipsă aruncă `CyberMP API unavailable: <metodă>`.
-- Clasificarea este **controlat de gazdă**: comportamentul unui `inkMenuScenario` creat din JS nu este descris de docs.cyber.mp. Capabilitățile `terminate`, `mainMenu` și `pauseEvents` verifică doar constructorul, pentru că handler-ul nu poate fi citit înainte de `onGameLoaded`.
+- Clasificarea este **controlat de gazdă**: comportamentul unui `inkMenuScenario` creat din JS nu este descris de docs.cyber.mp. Capabilitățile `terminate`, `mainMenu` și `pauseEvents` verifică doar constructorul, pentru că handler-ul nu poate fi citit înainte de `onGameLoaded`. Constructorul este legat de gazdă la `onInit`, deci aceste chei sunt `false` înainte de acea etapă.
 
 ## Integrare (v0.3.0)
 
@@ -51,7 +51,9 @@ const facades = createGameFacades({side, mp, report, requireStage: stageReady, a
 - `diagnostics()` apare în `runtime.diagnostics().facades`: capabilitățile, `engineState`, `terminating` (`true` după un `ExitGame` reușit), numărul de observatori, starea tick-ului și stările `pause` (`unavailable`, `idle`, `active` sau `failed`, plus ultima valoare citită) și `stream`.
 - În `sdk.capabilities`: `physicsTrace` (`trace`), `engineFacade` (`engineGlobals`), `engineTerminate` (`terminate`), `gameSystemFacade` (`gameSystems`), `pauseEvents`, `streamingWorldLoaded`, `savingLock`, `entityFacade` (`entities`) și `inkWidgets` (`widgets`).
 
-## Capabilități (`facades.capabilities`, obiect înghețat)
+## Capabilități (`facades.capabilities`, obiect înghețat cu valori vii)
+
+Fiecare cheie este un accesor care citește gazda în momentul citirii. CyberMP leagă clasele și funcțiile globale ale jocului la `onInit` ([ciclul de viață al clientului](https://docs.cyber.mp/guides/client/lifecycle/)), inclusiv când resursa repornește într-o lume deja încărcată; la pornirea resursei există doar `mp.setTick`/`mp.clearTick` și ajutoarele punții. Cheile care depind de joc sunt deci `false` înainte de `onInit` și `true` după. Până la v0.3.0 inclusiv erau calculate o singură dată, la crearea runtime-ului, iar pe un client real (jocul 2.5) `trace`, `engineGlobals`, `gameSystems`, `pauseEvents` și `savingLock` rămâneau `false`, deși apelurile funcționau după încărcarea lumii. Aceeași regulă este descrisă pentru `natives.capabilities` în [GAME-NATIVES](GAME-NATIVES.md#capabilități-nativescapabilities-obiect-înghețat-cu-valori-vii).
 
 | Cheie | Condiție |
 |---|---|
@@ -142,6 +144,7 @@ Port al `Trace` peste `gameSpatialQueriesSystem` din vanilla.
 - `IsGamePaused` se citește la fiecare al 10-lea tick (`constants.PAUSE_POLL_FRAMES`), deci un hook poate întârzia până la 10 cadre. Fiecare citire construiește un `inkMenuScenario` nou.
 - Un rezultat care nu este boolean sau o eroare a gazdei trec starea în `failed`, cu raport pentru fiecare plugin care observă; înregistrările noi aruncă `host polling failed`.
 - În multiplayer jocul poate să nu intre niciodată în pauză; atunci hook-urile nu se emit. Nu se presupune nimic despre meniul de pauză.
+- Un observator de pauză poate fi înregistrat din `Main`, înainte de `onInit`. Clasa `inkMenuScenario` nu este încă legată atunci, așa că înregistrarea este acceptată, iar prima citire de după încărcarea lumii decide: dacă nici atunci constructorul nu există, starea trece în `failed`, cu raport pentru fiecare plugin care observă. După `onInit`, o înregistrare fără constructor este refuzată pe loc cu `CyberMP API unavailable: inkMenuScenario`.
 
 **`IsSavingLocked()`.** Tipurile oficiale declară `ScriptGameInstance.IsSavingLocked(): [boolean, gameSaveLock[]]`. Se acceptă doar un tablou cu cel puțin două elemente, primul boolean și al doilea tablou; `lockCount` este lungimea celui de-al doilea. Orice altă formă (inclusiv un boolean simplu sau `[boolean]`) aruncă `Unexpected host result: IsSavingLocked`.
 
@@ -198,19 +201,30 @@ Elementele din [inventarul SDK](sdk-inventory.json) documentate aici (verificate
 | `sdk.physics.Trace.QueryFilter` | blocat | `physicsQueryFilter`/QueryPreset și Overlap nu au o cale documentată de construire |
 | `sdk.gameengine` | adaptat | doar „CGameEngine::Get (fațadă read-only)” și „GameInstance (handle opac)”: IsEP1, IsFinal, `GetGameInstanceFromEngine`, timp și cadru din `ScriptGameInstance`, rezoluția CyberMP, engineState derivat din etape |
 | `sdk.gameengine.Internals` | blocat | câmpurile `CBaseEngine`, `TakeScreenshot`, `GameInstance::GetSystem(IType*)`/`systemInstances`: fără API documentat |
-| `sdk.gameengine.Terminate` | controlat de gazdă | doar pe client, cu `allowTerminate`: `ExitGame()` prin `new mp.game.inkMenuScenario().GetSystemRequestsHandler()`; getter-ul Codeware rămâne refuzat |
+| `sdk.gameengine.Terminate` | controlat de gazdă | doar pe client, cu `allowTerminate`: `ExitGame()` prin `new mp.game.inkMenuScenario().GetSystemRequestsHandler()`; getter-ul Codeware rămâne refuzat; client real: neconfirmat |
 | `sdk.gameengine.Terminate.ExitStatus` | blocat | `ExitGame` nu primește cod de ieșire (orice `exitStatus` este refuzat); oprirea serverului nu are API documentat |
 | `sdk.gamesystem.Interfaces` | adaptat | părțile 1–2: `mp.game` (sisteme tipizate, inclusiv nume native cu literă mică), `ScriptGameInstance.Get*` (rezultat verificat cu `IsA("gameIGameSystem")`, getter-ele din moduri refuzate), `GetScriptableSystemsContainer().Get` |
 | `sdk.gamesystem.Interfaces.PluginDefined` | blocat | partea 3: sisteme definite de plugin (stub `.redscripts` nedocumentat) |
 | `sdk.natives.IGameSystem.SaveHooks` | adaptat | OnStreamingWorldLoaded (LoadingScreenSystem), IsSavingLocked (citire) |
-| `sdk.natives.IGameSystem.SaveHooks.Pause` | controlat de gazdă | OnGamePaused, OnGameResumed: detectare de front pe `IsGamePaused`, la fiecare al 10-lea tick |
+| `sdk.natives.IGameSystem.SaveHooks.Pause` | controlat de gazdă | OnGamePaused, OnGameResumed: detectare de front pe `IsGamePaused`, la fiecare al 10-lea tick; client real: limită a jocului |
 | `sdk.natives.IGameSystem.SaveHooks.SaveRestore` | blocat | OnBeforeGameSave, OnAfterGameSave, OnGameRestored, OnGamePrepared: fără eveniment documentat |
 | `sdk.natives.IGameSystem.SaveHooks.Stream` | blocat | OnGameSave, OnGameLoad: stream-ul motorului nu este accesibil |
-| `sdk.entity.Entity` | controlat de gazdă | fațadă de metode peste handle-uri, cu extensiile CyberMP |
+| `sdk.entity.Entity` | controlat de gazdă | fațadă de metode peste handle-uri, cu extensiile CyberMP; client real: confirmat parțial |
 | `sdk.entity.Entity.Components` | blocat | componente și template (Codeware), `FindEntityByID` |
-| `sdk.ink.Widgets` | controlat de gazdă | 24 de perechi Get*/Set*, rădăcină și căi din `self` |
+| `sdk.ink.Widgets` | controlat de gazdă | 24 de perechi Get*/Set*, rădăcină și căi din `self`; client real: confirmat parțial |
 | `sdk.serialization.ISerializable` | adaptat | GetClassName/IsA/IsExactlyA pe handle-uri IScriptable vii |
 | `sdk.serialization.ISerializable.PostLoad` | blocat | `PostLoadParams`, `PostLoad`, `Clone` |
+
+## Verificat pe un client CyberMP real (2026-12-07, jocul 2.5)
+
+Rezultatul pentru fiecare element „controlat de gazdă” este în [COMPATIBILITY](COMPATIBILITY.md#elemente-controlate-de-gazdă-verificare-pe-un-client-real-15). Ce privește fațadele:
+
+- Ordinea în care gazda își leagă membrii: la pornirea scriptului `mp.game` are 23 de membri (ajutoarele `on*`, `observe*` și `override`, `hashes`, `getSingleton`, `toVariant`, `fromVariant` și câteva funcții de afișare). `mp.game.TweakDB` apare la `onTweak`. Clasele și funcțiile globale ale jocului apar la `onInit`: 19.734 de membri, între ei `GetPlayer`, `ScriptGameInstance`, `inkMenuScenario`, `Vector4` și `IsEP1`. La `onGameLoaded` nu mai apare nimic. La intrarea pe server, `onTweak` și `onInit` au sosit în primele 2,5 secunde de la pornirea scriptului, iar `onGameLoaded` după 30–35 de secunde; la o repornire a resursei într-o lume încărcată, etapele sosesc în prima jumătate de secundă, în aceeași ordine.
+- `new mp.game.inkMenuScenario().GetSystemRequestsHandler()` întoarce un handler valid: `GetGameVersion()` a întors `"2.5"`, iar `IsGamePaused()` a întors `false`. Clientul avea Codeware instalat, deci faptul că acești membri sunt vanilla rămâne dedus din surse, nu dovedit acolo. `GetMenusState()` pe un scenariu construit astfel a întors `null`.
+- Pauza: jocul nu a intrat în pauză. `IsGamePaused()` a rămas `false` la 0, 100, 250, 500, 1000, 2000 și 5000 ms după `MenuScenario_PauseMenu.OnEnterScenario` și în toate cele 2341 de citiri la 250 ms din 10 minute, cu două deschideri ale meniului de pauză și două ale meniului hub. `saveHooks.On("OnGamePaused" | "OnGameResumed")` acceptă observatorii, dar evenimentele nu au apărut; un plugin de multiplayer nu se poate baza pe ele.
+- Apelurile `ScriptGameInstance.Get*` funcționează fără parametrul `GameInstance` (`GetTransactionSystem`, `GetWorkspotSystem`, `GetTeleportationFacility`).
+- `IsA("entEntity")` răspunde `true` pentru jucător; `GetEntityID`, `IsAttached`, `GetCurrentAppearanceName` și `GetWorldTransform` au formele așteptate. `PlayerPuppet` nu are `GetMorphWeights`, deși documentația CyberMP o descrie ca extensie a `entEntity`; are `GetMorphTargets` și `ApplyMorphTarget`.
+- `sdk.facades.ink`: `FromController(self)` a dat rădăcina, iar cei 24 de getteri au răspuns, atât din `MenuHubGameController.OnInitialize`, cât și din `StaminabarWidgetGameController.EvaluateStaminaBarVisibility`. Controlerele de HUD sunt apelate la intrarea pe server; după o repornire a resursei într-o lume încărcată nu mai sunt, fiindcă widget-urile lor există deja. Niciun `Set*` nu a fost exercitat.
 
 ## De verificat pe un client CyberMP real
 
